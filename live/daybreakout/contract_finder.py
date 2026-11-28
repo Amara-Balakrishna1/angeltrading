@@ -43,15 +43,44 @@ def _get_common_lot_size(scrip_master: List[Dict[str, Any]], symbol_base: str, e
     return max(set(lot_sizes), key=lot_sizes.count)
 
 
+def _is_last_week_of_month(today=None) -> bool:
+    """Returns True if today falls in the last 7 days of the month.
+    New weekly expiry contracts for the next month are listed during this window,
+    so the scrip master must be kept fresh.
+    """
+    import calendar
+    d = today or datetime.now().date()
+    last_day = calendar.monthrange(d.year, d.month)[1]
+    return d.day >= (last_day - 6)
+
+
 def load_scrip_master(force_reload: bool = False) -> List[Dict[str, Any]]:
-    """Loads and caches the Angel One OpenAPIScripMaster, prioritizing local live/OpenAPIScripMaster.json."""
+    """Loads and caches the Angel One OpenAPIScripMaster, prioritizing local live/OpenAPIScripMaster.json.
+
+    Auto-refresh policy:
+      - Last week of month (last 7 days): re-download if local file is older than 24 hours.
+        New weekly expiry contracts for the next month are listed during this window.
+      - Otherwise: use local file as-is.
+    """
+    import json, os
     global _scrip_master_cache
     if _scrip_master_cache is not None and not force_reload:
         return _scrip_master_cache
 
     local_file = ROOT / "live" / "OpenAPIScripMaster.json"
+    url = "https://margincalculator.angelbroking.com/OpenAPI_File/files/OpenAPIScripMaster.json"
+    disable_ssl = getattr(config, "disable_ssl", True)
+
+    # Auto-refresh: last week of month + local file older than 24h → force fresh download
+    if local_file.exists() and not force_reload and _is_last_week_of_month():
+        file_age_hours = (datetime.now().timestamp() - os.path.getmtime(local_file)) / 3600
+        if file_age_hours > 24:
+            print(f"[*] Last week of month — scrip master is {file_age_hours:.1f}h old, auto-refreshing...")
+            force_reload = True
+        else:
+            print(f"[*] Last week of month — scrip master is {file_age_hours:.1f}h old (fresh, no refresh needed).")
+
     if local_file.exists() and not force_reload:
-        import json
         try:
             with open(local_file, "r", encoding="utf-8") as f:
                 _scrip_master_cache = json.load(f)
@@ -59,16 +88,14 @@ def load_scrip_master(force_reload: bool = False) -> List[Dict[str, Any]]:
         except Exception as e:
             print(f"[!] Warning reading {local_file}: {e}")
 
-    url = "https://margincalculator.angelbroking.com/OpenAPI_File/files/OpenAPIScripMaster.json"
-    disable_ssl = getattr(config, "disable_ssl", True)
     print("[*] Downloading OpenAPIScripMaster for contract lookup...")
     resp = requests.get(url, timeout=35, verify=not disable_ssl)
     resp.raise_for_status()
     _scrip_master_cache = resp.json()
     try:
-        import json
         with open(local_file, "w", encoding="utf-8") as f:
             json.dump(_scrip_master_cache, f)
+        print(f"[+] Saved {len(_scrip_master_cache)} instruments → {local_file.name}")
     except Exception:
         pass
     print(f"[+] Loaded {len(_scrip_master_cache)} instruments into cache.")
@@ -135,29 +162,39 @@ def get_nearest_expiry(
                         valid_expiries.add(exp_date)
                         
                         # Track lot sizes for this expiry
+                        # NOTE: scrip master stores lotsize as strings, so try int() conversion
                         item_lot_size = item.get("lotsize")
-                        if item_lot_size and isinstance(item_lot_size, (int, float)):
-                            if exp_str not in expiry_lot_sizes:
-                                expiry_lot_sizes[exp_str] = []
-                            expiry_lot_sizes[exp_str].append(int(item_lot_size))
+                        if item_lot_size:
+                            try:
+                                lot_size_int = int(item_lot_size)
+                                if lot_size_int > 0:
+                                    if exp_str not in expiry_lot_sizes:
+                                        expiry_lot_sizes[exp_str] = []
+                                    expiry_lot_sizes[exp_str].append(lot_size_int)
+                            except (ValueError, TypeError):
+                                pass
                 except ValueError:
                     pass
+
+    # Debug: show all future expiries found for this symbol
+    all_found = sorted(valid_expiries)
+    print(f"[*] {symbol_base} future expiries in scrip master: {[d.strftime('%d%b%Y').upper() for d in all_found]}")
 
     # Select expiry that is future AND has lot size data
     if expiry_lot_sizes:
         # Find the minimum future expiry that has lot size data
-        nearest_str = min(expiry_lot_sizes.keys(), 
+        nearest_str = min(expiry_lot_sizes.keys(),
                          key=lambda x: datetime.strptime(x, "%d%b%Y").date())
         nearest_date = datetime.strptime(nearest_str, "%d%b%Y").date()
         _nearest_expiry_cache[cache_key] = (nearest_str, nearest_date)
-        print(f"[+] Selected expiry with lot size: {nearest_str}")
+        print(f"[+] {symbol_base}: Selected nearest expiry with lot size: {nearest_str}")
         return nearest_str, nearest_date
     elif valid_expiries:
         # Fallback: use minimum future expiry even without lot size data
         nearest_date = min(valid_expiries)
-        nearest_str = nearest_date.strftime("%d%b%y").upper()
+        nearest_str = nearest_date.strftime("%d%b%Y").upper()
         _nearest_expiry_cache[cache_key] = (nearest_str, nearest_date)
-        print(f"[!] Warning: Selected expiry without lot size data: {nearest_str}")
+        print(f"[!] {symbol_base}: Warning: Selected expiry without lot size data: {nearest_str}")
         return nearest_str, nearest_date
 
 

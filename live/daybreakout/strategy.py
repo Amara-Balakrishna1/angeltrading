@@ -16,11 +16,6 @@ from SmartApi.smartConnect import SmartConnect
 
 from live.daybreakout.config import INSTRUMENTS, BREAKOUT_CONFIG, RISK_CONFIG, GAP_CONFIG, VIX_CONFIG
 from live.daybreakout.logger import logger
-
-# Import at function level to avoid circular dependency
-def get_stop_monitor_function():
-    from live.daybreakout.executor import stop_position_monitor
-    return stop_position_monitor
 from live.daybreakout.range_calculator import (
     get_previous_day_range,
     fetch_15m_candles,
@@ -47,6 +42,9 @@ from live.daybreakout.executor import (
     fetch_manual_exit_price,
     apply_x_factor,
     _monitoring_state,
+    start_order_update_stream,
+    stop_order_update_stream,
+    start_closing_signal_monitor,
 )
 from live.daybreakout.gap_analyzer import (
     GapInfo,
@@ -61,11 +59,26 @@ from live.daybreakout.signals import (
     extra_15m_candles_wait,
     update_gap_territory,
 )
-from live.daybreakout.delay_state import (
-    save_delay_state,
-    load_delay_state,
-    clear_delay_state,
-)
+
+
+def _stop_shared_monitors_if_idle(paper_trade: bool = False) -> None:
+    """
+    Stop shared daemon helpers only when no monitored trades remain.
+
+    Early strategy exits must not tear down the global order-update stream or
+    P&L monitor while another mode / residual position still needs them.
+    """
+    if paper_trade:
+        return
+    try:
+        if not _monitoring_state.stop_monitoring():
+            logger.info(
+                "Leaving shared monitors running; active trade(s) still registered"
+            )
+            return
+        stop_order_update_stream()
+    except Exception as e:
+        logger.error(f"Error stopping shared monitors: {e}")
 
 
 # ---------------------------------------------------------------------------
@@ -349,50 +362,6 @@ def evaluate_vix_reversal_filter(
     return exec_direction, should_reverse, vix_pct, vix_filter_applied, vix_filter_reason
 
 
-def should_apply_vix_entry_delay(
-    smart_api,
-    direction: str,
-    prev_vix_close: Optional[float] = None,
-) -> Tuple[bool, Optional[float], str]:
-    """
-    Evaluates if entry should be delayed based on India VIX percentage change:
-    - If VIX increases by +2% to +8% and direction is BEARISH (breached Low): delay entry
-    - If VIX decreases by -6% to -2% and direction is BULLISH (breached High): delay entry
-
-    Returns:
-        (should_delay, vix_pct, delay_reason)
-    """
-    should_delay = False
-    vix_pct = None
-    delay_reason = ""
-
-    if smart_api is not None and prev_vix_close and prev_vix_close > 0:
-        try:
-            vix_ltp = get_ltp(smart_api, VIX_CONFIG["token"], VIX_CONFIG["symbol"], VIX_CONFIG["exchange"], timeout=5.0)
-            if vix_ltp > 0:
-                vix_pct = ((vix_ltp - prev_vix_close) / prev_vix_close) * 100.0
-                vix_inc_min = VIX_CONFIG.get("vix_increase_min", 2.0)
-                vix_inc_max = VIX_CONFIG.get("bearish_vix_threshold", 8.0)
-                vix_dec_min = VIX_CONFIG.get("bullish_vix_threshold", -6.0)
-                vix_dec_max = VIX_CONFIG.get("vix_decrease_max", -2.0)
-                delay_minutes = VIX_CONFIG.get("vix_delay_minutes", 30)
-
-                # Check for VIX increase (+2% to +8%) with BEARISH breakout
-                if direction == "BEARISH" and vix_inc_min <= vix_pct <= vix_inc_max:
-                    should_delay = True
-                    delay_reason = f"VIX increased by +{vix_pct:.2f}% (threshold: +{vix_inc_min:.1f}% to +{vix_inc_max:.1f}%) with BEARISH breakout - wait {delay_minutes} minutes"
-
-                # Check for VIX decrease (-6% to -2%) with BULLISH breakout
-                elif direction == "BULLISH" and vix_dec_min <= vix_pct <= vix_dec_max:
-                    should_delay = True
-                    delay_reason = f"VIX decreased by {vix_pct:.2f}% (threshold: {vix_dec_min:.1f}% to {vix_dec_max:.1f}%) with BULLISH breakout - wait {delay_minutes} minutes"
-
-        except Exception as e:
-            logger.warning(f"Could not fetch live India VIX for entry delay check: {e}")
-
-    return should_delay, vix_pct, delay_reason
-
-
 def _is_same_as_gap_direction(breakout_direction: str, gap_info: GapInfo) -> bool:
     """Returns True when the breakout direction matches the overnight gap direction."""
     return (
@@ -581,11 +550,6 @@ def _run_15m_close_monitor(
     last_result: Dict[str, Any] = {"status": "NO_SIGNAL"}
     today = datetime.now().strftime("%Y-%m-%d")
 
-    # VIX delay state management (non-blocking) - load from persistence
-    vix_delay_active: Dict[str, Any] = load_delay_state()  # signal_key -> {start_time, direction, delay_minutes}
-    if vix_delay_active:
-        logger.info(f"Loaded {len(vix_delay_active)} persisted VIX delays from previous session")
-
     # Consecutive loss tracking (load from state for this specific mode)
     consecutive_losses = get_consecutive_losses(inst["name"], mode=strategy_mode)
 
@@ -762,14 +726,17 @@ def _run_15m_close_monitor(
                 if daily_trades >= RISK_CONFIG["max_daily_trades"]:
                     print(f"[!] Daily max trades reached for {strategy_mode} ({daily_trades}). Stopping.")
                     logger.warning(f"Daily max trades reached for {strategy_mode} ({daily_trades}) - Stopping")
+                    _stop_shared_monitors_if_idle(paper_trade)
                     return {"status": "DAILY_MAX_TRADES_EXCEEDED"}
                 if daily_loss <= scaled_risk["daily_max_loss"]:
                     print(f"[!] Daily max loss reached for {strategy_mode} (Cumulative Loss: Rs.{daily_loss:.2f} <= Rs.{scaled_risk['daily_max_loss']:.2f}). Stopping.")
                     logger.warning(f"Daily max loss reached for {strategy_mode} (Cumulative Loss: Rs.{daily_loss:.2f}) - Stopping")
+                    _stop_shared_monitors_if_idle(paper_trade)
                     return {"status": "DAILY_MAX_LOSS_EXCEEDED"}
                 if daily_profit >= scaled_risk["daily_max_profit"]:
                     print(f"[!] Daily max profit reached for {strategy_mode} (Net P&L: Rs.{daily_profit:.2f} >= Rs.{scaled_risk['daily_max_profit']:.2f}). Stopping for the day.")
                     logger.info(f"Daily max profit reached for {strategy_mode} (Net P&L: Rs.{daily_profit:.2f}) - Stopping for the day")
+                    _stop_shared_monitors_if_idle(paper_trade)
                     return {"status": "DAILY_MAX_PROFIT_EXCEEDED"}
 
                 # ── Stop-Loss Cooldown Check (wait 45-60 min after SL, mode-scoped) ──────
@@ -802,6 +769,7 @@ def _run_15m_close_monitor(
                 if consecutive_losses >= max_consecutive_losses:
                     print(f"[!] CONSECUTIVE LOSS LIMIT REACHED for {strategy_mode} ({consecutive_losses} losses). Stopping for the day.")
                     logger.warning(f"Consecutive loss limit reached for {strategy_mode} ({consecutive_losses}). Stopping for the day.")
+                    _stop_shared_monitors_if_idle(paper_trade)
                     return {"status": "CONSECUTIVE_LOSS_LIMIT_REACHED"}
 
                 # ── VIX Volatility Filter + Reversal ────────────────────────
@@ -811,215 +779,6 @@ def _run_15m_close_monitor(
                     reverse=reverse,
                     prev_vix_close=prev_vix_close,
                 )
-
-                # ── VIX Entry Delay Check (Non-blocking) ─────────────────────
-                should_delay, vix_delay_pct, delay_reason = should_apply_vix_entry_delay(
-                    smart_api=smart_api,
-                    direction=signal.direction,
-                    prev_vix_close=prev_vix_close,
-                )
-
-                delay_minutes = VIX_CONFIG.get("vix_delay_minutes", 30)
-                max_stall_minutes = VIX_CONFIG.get("vix_max_stall_minutes", 45)
-                signal_key = f"{c_time}_{signal.direction}"
-
-                # Check if this signal is already being delayed
-                was_delayed = False
-                forced_decision = False  # Track if we forced a decision due to max stall time
-                exec_direction_override = None  # Track if we overrode the direction
-
-                if signal_key in vix_delay_active:
-                    delay_info = vix_delay_active[signal_key]
-                    elapsed_mins = (datetime.now() - delay_info["start_time"]).total_seconds() / 60.0
-
-                    # Check absolute maximum stall time (cap)
-                    if elapsed_mins >= max_stall_minutes:
-                        print(f"   [VIX DELAY] Maximum stall time reached ({max_stall_minutes}m). Forcing trade decision based on candle analysis.")
-                        logger.warning(f"VIX Delay max stall time reached ({max_stall_minutes}m) - forcing trade decision")
-
-                        # Check last 3 15-minute candles for low breakdown
-                        try:
-                            candle_check_count = VIX_CONFIG.get("vix_candle_check_count", 3)
-                            candles = _load_candles()
-                            recent_candles = candles[-candle_check_count:] if len(candles) >= candle_check_count else candles
-
-                            if len(recent_candles) >= 2:
-                                # Check based on original direction
-                                if delay_info["direction"] == "BULLISH":
-                                    # Original was BULLISH breakout (VIX -2% to -6%)
-                                    # Check if any candle's low is broken by next candle's low
-                                    low_broken = False
-                                    for i in range(len(recent_candles) - 1):
-                                        current_low = float(recent_candles[i][3])
-                                        next_low = float(recent_candles[i + 1][3])
-                                        if next_low < current_low:
-                                            low_broken = True
-                                            print(f"   [VIX DELAY] Candle {i} low ({current_low:.2f}) broken by next candle low ({next_low:.2f})")
-                                            logger.info(f"VIX Delay: Low breakdown detected - switching to BEARISH")
-                                            break
-
-                                    # Force trade decision with direction override
-                                    if low_broken:
-                                        # Switch to BEARISH
-                                        print(f"   [VIX DELAY] LOW BREAKOUT DETECTED - Taking BEARISH trade instead of {delay_info['direction']}")
-                                        logger.warning(f"VIX Delay forced decision: Switching from {delay_info['direction']} to BEARISH due to low breakdown")
-                                        exec_direction_override = "BEARISH"
-                                    else:
-                                        print(f"   [VIX DELAY] No low breakdown - Proceeding with original {delay_info['direction']} direction")
-                                        logger.info(f"VIX Delay forced decision: No low breakdown - keeping {delay_info['direction']} direction")
-                                        exec_direction_override = delay_info["direction"]
-                                elif delay_info["direction"] == "BEARISH":
-                                    # Original was BEARISH breakout (VIX +2% to +8%)
-                                    # Check if any candle's high is broken by next candle's high
-                                    high_broken = False
-                                    for i in range(len(recent_candles) - 1):
-                                        current_high = float(recent_candles[i][2])
-                                        next_high = float(recent_candles[i + 1][2])
-                                        if next_high > current_high:
-                                            high_broken = True
-                                            print(f"   [VIX DELAY] Candle {i} high ({current_high:.2f}) broken by next candle high ({next_high:.2f})")
-                                            logger.info(f"VIX Delay: High breakdown detected - switching to BULLISH")
-                                            break
-
-                                    # Force trade decision with direction override
-                                    if high_broken:
-                                        # Switch to BULLISH
-                                        print(f"   [VIX DELAY] HIGH BREAKOUT DETECTED - Taking BULLISH trade instead of {delay_info['direction']}")
-                                        logger.warning(f"VIX Delay forced decision: Switching from {delay_info['direction']} to BULLISH due to high breakdown")
-                                        exec_direction_override = "BULLISH"
-                                    else:
-                                        print(f"   [VIX DELAY] No high breakdown - Proceeding with original {delay_info['direction']} direction")
-                                        logger.info(f"VIX Delay forced decision: No high breakdown - keeping {delay_info['direction']} direction")
-                                        exec_direction_override = delay_info["direction"]
-                                else:
-                                    # Unknown direction - keep original
-                                    print(f"   [VIX DELAY] Unknown direction {delay_info['direction']} - keeping original")
-                                    exec_direction_override = delay_info["direction"]
-
-                            # Remove delay and proceed regardless
-                            del vix_delay_active[signal_key]
-                            save_delay_state(vix_delay_active)
-                            was_delayed = True
-                            forced_decision = True
-                            # Skip to trade execution with override direction
-                        except Exception as candle_err:
-                            logger.error(f"Error during candle analysis for forced decision: {candle_err}")
-                            print(f"   [VIX DELAY] Error analyzing candles - proceeding with original direction")
-                            del vix_delay_active[signal_key]
-                            save_delay_state(vix_delay_active)
-                            was_delayed = True
-                            forced_decision = True
-                            exec_direction_override = delay_info["direction"]
-                        # Skip the rest of the delay logic if we made a forced decision
-                        if forced_decision:
-                            continue
-                    else:
-                        # Normal delay flow - check if initial delay period has elapsed
-                        if elapsed_mins >= delay_info["delay_minutes"]:
-                            # Delay period elapsed, verify breakout AND re-check VIX conditions
-                            try:
-                                current_ltp = get_ltp(smart_api, spot_token, spot_symbol, spot_exchange, timeout=5.0)
-                                breakout_valid = False
-                                vix_still_delayed = False
-
-                                # Re-check VIX conditions to see if delay is still needed
-                                if prev_vix_close and prev_vix_close > 0:
-                                    try:
-                                        vix_ltp = get_ltp(smart_api, VIX_CONFIG["token"], VIX_CONFIG["symbol"], VIX_CONFIG["exchange"], timeout=5.0)
-                                        if vix_ltp > 0:
-                                            vix_pct = ((vix_ltp - prev_vix_close) / prev_vix_close) * 100.0
-                                            vix_inc_min = VIX_CONFIG.get("vix_increase_min", 2.0)
-                                            vix_inc_max = VIX_CONFIG.get("bearish_vix_threshold", 8.0)
-                                            vix_dec_min = VIX_CONFIG.get("bullish_vix_threshold", -6.0)
-                                            vix_dec_max = VIX_CONFIG.get("vix_decrease_max", -2.0)
-
-                                            # Check if VIX conditions still apply
-                                            if delay_info["direction"] == "BEARISH" and vix_inc_min <= vix_pct <= vix_inc_max:
-                                                vix_still_delayed = True
-                                                print(f"   [VIX DELAY] VIX still elevated (+{vix_pct:.2f}%) - keeping delay active")
-                                                logger.info(f"VIX Delay extended: VIX still at +{vix_pct:.2f}% (threshold: +{vix_inc_min:.1f}% to +{vix_inc_max:.1f}%)")
-                                            elif delay_info["direction"] == "BULLISH" and vix_dec_min <= vix_pct <= vix_dec_max:
-                                                vix_still_delayed = True
-                                                print(f"   [VIX DELAY] VIX still suppressed ({vix_pct:.2f}%) - keeping delay active")
-                                                logger.info(f"VIX Delay extended: VIX still at {vix_pct:.2f}% (threshold: {vix_dec_min:.1f}% to {vix_dec_max:.1f}%)")
-                                            else:
-                                                print(f"   [VIX DELAY] VIX normalized ({vix_pct:+.2f}%) - proceeding with verification")
-                                                logger.info(f"VIX Delay complete: VIX normalized to {vix_pct:+.2f}%")
-                                    except Exception as vix_err:
-                                        logger.warning(f"Could not re-check VIX during delay verification: {vix_err}")
-                                        # Proceed with price verification if VIX check fails
-
-                                # Verify price breakout if VIX conditions are normalized
-                                if not vix_still_delayed:
-                                    if delay_info["direction"] == "BULLISH" and current_ltp > range_high:
-                                        print(f"   [VIX DELAY] Breakout still valid - Price {current_ltp:.2f} > High {range_high:.2f}")
-                                        logger.info(f"VIX Delay confirmed: BULLISH breakout still valid (Price {current_ltp:.2f} > High {range_high:.2f})")
-                                        breakout_valid = True
-                                    elif delay_info["direction"] == "BEARISH" and current_ltp < range_low:
-                                        print(f"   [VIX DELAY] Breakout still valid - Price {current_ltp:.2f} < Low {range_low:.2f}")
-                                        logger.info(f"VIX Delay confirmed: BEARISH breakout still valid (Price {current_ltp:.2f} < Low {range_low:.2f})")
-                                        breakout_valid = True
-                                    else:
-                                        print(f"   [VIX DELAY] Breakout NO LONGER VALID - Price {current_ltp:.2f}. Skipping entry.")
-                                        logger.warning(f"VIX Delay cancelled: Breakout no longer valid (Price {current_ltp:.2f}, Direction: {delay_info['direction']})")
-                                        del vix_delay_active[signal_key]
-                                        save_delay_state(vix_delay_active)
-                                        continue
-
-                                if breakout_valid:
-                                    # Remove from delay map and proceed to execution
-                                    del vix_delay_active[signal_key]
-                                    # Save updated delay state
-                                    save_delay_state(vix_delay_active)
-                                    # Mark as delayed for trade reason
-                                    was_delayed = True
-                                else:
-                                    # VIX still triggers delay - extend delay by another cycle
-                                    delay_info["start_time"] = datetime.now()
-                                    remaining_mins = delay_info["delay_minutes"]
-                                    print(f"   [VIX DELAY] Delay extended by {remaining_mins:.0f}m more due to VIX conditions")
-                                    continue
-                            except Exception as e:
-                                logger.error(f"Error during VIX delay verification: {e}")
-                                print(f"   [VIX DELAY] Error verifying breakout: {e}. Skipping entry.")
-                                del vix_delay_active[signal_key]
-                                save_delay_state(vix_delay_active)
-                                continue
-                        else:
-                            # Still waiting, skip this signal for now
-                            remaining_mins = delay_info["delay_minutes"] - elapsed_mins
-                            print(f"   [VIX DELAY] Waiting {remaining_mins:.0f}m more for entry confirmation...")
-                            continue
-                elif should_delay:
-                    # Check if delay would push past last entry time using datetime objects
-                    current_dt = datetime.now()
-                    delay_end_dt = current_dt + timedelta(minutes=delay_minutes)
-
-                    # Parse last_entry as datetime for proper comparison
-                    last_entry_h, last_entry_m = map(int, last_entry.split(":"))
-                    last_entry_dt = current_dt.replace(hour=last_entry_h, minute=last_entry_m, second=0, microsecond=0)
-
-                    if delay_end_dt > last_entry_dt:
-                        delay_end_str = delay_end_dt.strftime("%H:%M")
-                        print(f"   [VIX DELAY] Delay would push entry past {last_entry} (delay ends at {delay_end_str}). Skipping delay, entering immediately.")
-                        logger.warning(f"VIX Delay skipped: Would push entry past last entry time {last_entry}")
-                        # Proceed without delay - skip the delay logic and continue to trade execution
-                    else:
-                        # Start delay tracking (non-blocking)
-                        print(f"\n   [VIX DELAY] {delay_reason}")
-                        print(f"   [VIX DELAY] Non-blocking delay started. Will verify in {delay_minutes} minutes.")
-                        logger.info(f"VIX Entry Delay triggered (non-blocking): {delay_reason}. Will verify in {delay_minutes} minutes.")
-
-                        vix_delay_active[signal_key] = {
-                            "start_time": datetime.now(),
-                            "direction": signal.direction,
-                            "delay_minutes": delay_minutes,
-                            "c_close": c_close,
-                            "c_time": c_time,
-                        }
-                        # Save delay state to persistence
-                        save_delay_state(vix_delay_active)
-                        continue
 
                 trade_type_label = 'Breakout' if signal.trade_type == 'BREAKOUT' else 'Recovery'
                 if should_reverse:
@@ -1036,25 +795,10 @@ def _run_15m_close_monitor(
                 if vix_filter_applied:
                     trade_reason += f" [{vix_filter_reason}]"
 
-                # Apply direction override if forced decision was made
-                if exec_direction_override:
-                    exec_direction = exec_direction_override
-                    print(f"   [VIX DELAY FORCED] Using override direction: {exec_direction}")
-                    logger.warning(f"VIX Delay forced direction override: {exec_direction}")
-
-                # Add delay reason if this signal was delayed
-                if was_delayed:
-                    if forced_decision:
-                        trade_reason += f" [VIX Delay: Max stall ({max_stall_minutes}m) reached - Forced decision]"
-                    else:
-                        trade_reason += f" [VIX Delay Applied: {delay_minutes}min wait verified]"
-
                 vix_pct_str = f"{vix_pct:+.2f}%" if vix_pct is not None else "N/A"
                 print(f"\n{'=' * 65}")
                 print(f"[CONFIRMED] 15m {signal.trade_type}: {signal.direction} close {c_close:.2f}")
                 print(f"   India VIX: {vix_pct_str} | VIX Filter: {'ACTIVE — ' + vix_filter_reason if vix_filter_applied else 'OFF'}")
-                if was_delayed:
-                    print(f"   VIX Entry Delay: APPLIED (verified after {delay_minutes}min)")
                 if should_reverse:
                     print(f"[REVERSE MODE] Flipping direction to {exec_direction}")
                 elif reverse and not vix_filter_applied:
@@ -1064,7 +808,7 @@ def _run_15m_close_monitor(
                 print(f"{'=' * 65}")
                 logger.info(
                     f"[CONFIRMED] 15m {signal.trade_type}: {signal.direction} close {c_close:.2f} | "
-                    f"VIX {vix_pct_str} | VIX Filter: {vix_filter_applied} | VIX Delay: {should_delay} | Exec Direction: {exec_direction}"
+                    f"VIX {vix_pct_str} | VIX Filter: {vix_filter_applied} | Exec Direction: {exec_direction}"
                 )
 
                 last_result = _build_and_execute(
@@ -1143,6 +887,7 @@ def _run_15m_close_monitor(
                     last_result.setdefault("status", "SESSION_END")
                 else:
                     last_result = {"status": "SESSION_END"}
+                _stop_shared_monitors_if_idle(paper_trade)
                 return last_result
 
             wait_s = seconds_until_next_15m_close()
@@ -1164,11 +909,7 @@ def _run_15m_close_monitor(
             logger.warning("Strategy monitoring stopped by user")
             if watchdog_stop_event:
                 watchdog_stop_event.set()
-            try:
-                stop_monitor = get_stop_monitor_function()
-                stop_monitor()  # Stop parallel P&L monitor
-            except Exception as e:
-                logger.error(f"Error stopping position monitor: {e}")
+            _stop_shared_monitors_if_idle(paper_trade)
             return {"status": "INTERRUPTED"}
         except Exception as e:
             print(f"[!] Error in 15-min monitor: {e}")
@@ -1185,7 +926,7 @@ def run_daybreakout_strategy(
     range_high: Optional[float] = None,
     range_low: Optional[float] = None,
     trading_day: Optional[str] = None,
-    lots: int = 10,
+    lots: int = RISK_CONFIG.get("lots", 10),
     confirmation_seconds: int = BREAKOUT_CONFIG["confirmation_seconds"],
     poll_interval: float = BREAKOUT_CONFIG["poll_interval_seconds"],
     smart_api: Optional[SmartConnect] = None,
@@ -1418,7 +1159,23 @@ def run_daybreakout_strategy(
             logger.error(f"Error refreshing range data: {e}")
 
     # ------------------------------------------------------------------
-    # Step 3 — Start EOD Watchdog (Thread 3)
+    # Step 3 — Start Order Update Stream and Closing Signal Monitor
+    # ------------------------------------------------------------------
+    if not paper_trade:
+        start_order_update_stream(smart_api)
+        logger.info("Started Angel order-update WebSocket")
+
+        # Start closing signal monitor to check for reversal/recovery signals
+        _closing_monitor_thread = start_closing_signal_monitor(
+            smart_api=smart_api,
+            range_high=range_high,
+            range_low=range_low,
+            check_interval=30.0,
+        )
+        logger.info("Started closing signal monitor thread")
+
+    # ------------------------------------------------------------------
+    # Step 4 — Start EOD Watchdog (Thread 3)
     # Guarantees square_off at 3:10 PM (or 2:45 PM on expiry day) regardless of Thread 1/2 state.
     # ------------------------------------------------------------------
     watchdog_stop_event = threading.Event()
@@ -1536,12 +1293,15 @@ def run_daybreakout_strategy(
             daily_profit = get_daily_profit_stats(symbol_base=inst["name"], mode=strategy_mode)
             if daily_trades >= RISK_CONFIG["max_daily_trades"]:
                 print(f"[!] Daily max trades reached ({daily_trades}) for {inst['name']} ({strategy_mode}). Stopping.")
+                _stop_shared_monitors_if_idle(paper_trade)
                 return {"status": "DAILY_MAX_TRADES_EXCEEDED"}
             if daily_loss <= scaled_risk["daily_max_loss"]:
                 print(f"[!] Daily max loss reached (Cumulative Loss: Rs.{daily_loss:.2f} <= Rs.{scaled_risk['daily_max_loss']:.2f}) for {inst['name']} ({strategy_mode}). Stopping.")
+                _stop_shared_monitors_if_idle(paper_trade)
                 return {"status": "DAILY_MAX_LOSS_EXCEEDED"}
             if daily_profit >= scaled_risk["daily_max_profit"]:
                 print(f"[!] Daily max profit reached (Net P&L: Rs.{daily_profit:.2f} >= Rs.{scaled_risk['daily_max_profit']:.2f}) for {inst['name']} ({strategy_mode}). Stopping for the day.")
+                _stop_shared_monitors_if_idle(paper_trade)
                 return {"status": "DAILY_MAX_PROFIT_EXCEEDED"}
 
             sl_cooldown_min = RISK_CONFIG.get("sl_cooldown_minutes", 45)
@@ -1829,6 +1589,7 @@ def run_daybreakout_strategy(
                             logger.error(f"Error squaring off {tid} at session end: {sq_err}")
                 else:
                     square_off_all(smart_api, inst["name"], is_eod=True, mode=None)
+                _stop_shared_monitors_if_idle(paper_trade)
                 return {"status": "SESSION_END"}
 
             time.sleep(poll_interval)
@@ -1838,11 +1599,7 @@ def run_daybreakout_strategy(
             logger.warning("Strategy monitoring stopped by user")
             if watchdog_stop_event:
                 watchdog_stop_event.set()
-            try:
-                stop_monitor = get_stop_monitor_function()
-                stop_monitor()  # Stop parallel P&L monitor
-            except Exception as e:
-                logger.error(f"Error stopping position monitor: {e}")
+            _stop_shared_monitors_if_idle(paper_trade)
             return {"status": "INTERRUPTED"}
         except Exception as e:
             print(f"[!] Error in monitoring loop: {e}")

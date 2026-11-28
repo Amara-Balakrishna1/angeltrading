@@ -20,6 +20,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from live.daybreakout.strategy import run_daybreakout_strategy as _original_run_daybreakout_strategy
+from live.daybreakout.config import RISK_CONFIG
 
 try:
     from live.daybreakout.logger import logger
@@ -49,7 +50,7 @@ def run_daybreakout_strategy_patched(
     range_high: Optional[float] = None,
     range_low: Optional[float] = None,
     trading_day: Optional[str] = None,
-    lots: int = 10,
+    lots: int = RISK_CONFIG.get("lots", 10),
     confirmation_seconds: int = 300,
     poll_interval: float = 1.0,
     smart_api=None,

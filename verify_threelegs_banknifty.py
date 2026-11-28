@@ -29,7 +29,7 @@ print("=" * 65)
 # Test 1: Directory structure
 print("\n[1] Checking directory structure...")
 live_dir = ROOT / "live"
-threelegs_dir = live_dir / "threelegs"
+threelegs_dir = live_dir / "threelegs_banknifty"
 
 required_files = [
     "__init__.py",
@@ -57,7 +57,7 @@ if missing_files:
 # Test 2: Config module
 print("\n[2] Testing config module...")
 try:
-    from live.threelegs.config import INSTRUMENT_CONFIG, MONITORING_TIMES, ENTRY_TIME, EXIT_TIME
+    from live.threelegs_banknifty.config import INSTRUMENT_CONFIG, MONITORING_TIMES, ENTRY_TIME, EXIT_TIME
     print(f"    [OK] INSTRUMENT_CONFIG: {list(INSTRUMENT_CONFIG.keys())}")
     print(f"    [OK] MONITORING_TIMES: {MONITORING_TIMES}")
     print(f"    [OK] ENTRY_TIME: {ENTRY_TIME}")
@@ -69,7 +69,7 @@ except Exception as e:
 # Test 3: Logger module
 print("\n[3] Testing logger module...")
 try:
-    from live.threelegs.logger import logger, setup_logger
+    from live.threelegs_banknifty.logger import logger, setup_logger
     print(f"    [OK] Logger module imported successfully")
     print(f"    [OK] Logger name: {logger.name}")
 except Exception as e:
@@ -107,6 +107,6 @@ print("\n" + "=" * 65)
 print("VERIFICATION COMPLETE - All checks passed!")
 print("=" * 65)
 print("\nTo run the strategy:")
-print("  python live/threelegs/main.py --paper --side CE")
+print("  python live/threelegs_banknifty/main.py --paper --side CE")
 print("\nFor live trading:")
-print("  python live/threelegs/main.py --side CE")
+print("  python live/threelegs_banknifty/main.py --side CE")

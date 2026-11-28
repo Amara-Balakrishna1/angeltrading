@@ -43,6 +43,8 @@ from live.daybreakout.executor import (
     login_smart_api, get_daily_trade_stats, get_ltp, verify_margin_precaution,
     start_order_update_stream, stop_order_update_stream,
     recover_existing_positions, get_active_trade_count, apply_x_factor,
+    start_closing_signal_monitor,
+    _monitoring_state,
 )
 from live.daybreakout.gap_analyzer import get_opening_gap, print_gap_summary
 from live.daybreakout.logger import logger
@@ -157,7 +159,7 @@ def run_strategy_instance(
     print(f"  Mode: {'REVERSE (Fade Breakouts)' if reverse else 'NO-REVERSE (Follow Breakouts)'}")
     print(f"  Instrument: {instrument_name}")
     print(f"  Structure: {structure.upper()}")
-    print(f"  Lots: {lots} (raw) × {x_factor}x (x_factor) = {effective} effective lots")
+    print(f"  Lots: {effective} (already scaled by x_factor)")
     print(f"{'=' * 80}\n")
     logger.info(f"Starting {mode_name} strategy instance - Reverse: {reverse}, Instrument: {instrument_name}")
 
@@ -171,7 +173,7 @@ def run_strategy_instance(
             range_high=range_high,
             range_low=range_low,
             trading_day=trading_day,
-            lots=lots,
+            lots=effective,  # Pass scaled lots, not base lots
             confirmation_seconds=BREAKOUT_CONFIG["confirmation_seconds"],
             smart_api=smart_api,
             paper_trade=paper_trade,
@@ -212,7 +214,7 @@ def main():
     parser.add_argument("--instrument", "-i", choices=["NIFTY", "SENSEX"], default=None, help="Instrument to trade (NIFTY or SENSEX)")
     parser.add_argument("--combination", type=str2bool, nargs="?", const=True, default=None, help="Combination mode (true/false): find nearest expiry instrument and trade accordingly (default: false)")
     parser.add_argument("--structure", "-s", choices=["spread", "naked"], default=None, help="Option structure (spread or naked call/put) (default: spread)")
-    parser.add_argument("--lots", "-l", type=int, default=10, help="Number of lots to trade (default: 10)")
+    parser.add_argument("--lots", "-l", type=int, default=RISK_CONFIG.get("lots", 10), help=f"Number of lots to trade (default: {RISK_CONFIG.get('lots', 10)} from config)")
     parser.add_argument("--high", type=float, default=None, help="Manual override for Range High")
     parser.add_argument("--low", type=float, default=None, help="Manual override for Range Low")
     parser.add_argument("--date", type=str, default=None, help="Previous trading day override (YYYY-MM-DD)")
@@ -303,8 +305,8 @@ def main():
     # Both threads run at the same time, so effective exposure is 2x the per-thread lots.
     # Lots are already scaled by x_factor, so use effective_lots for the margin check.
     if not args.paper:
-        print(f"[*] Dual-mode margin check: {args.lots} lots × {active_x_factor}x (x_factor) = {effective_lots} lots/instance × 2 threads = {effective_lots * 2} lots total exposure")
-        logger.info(f"Dual-mode margin check: {args.lots} lots x {active_x_factor}x = {effective_lots} lots/instance x 2 threads = {effective_lots * 2} lots total exposure")
+        print(f"[*] Dual-mode margin check: {effective_lots} lots/instance × 2 threads = {effective_lots * 2} lots total exposure")
+        logger.info(f"Dual-mode margin check: {effective_lots} lots/instance x 2 threads = {effective_lots * 2} lots total exposure")
         verify_margin_precaution(
             smart_api=smart_api,
             lots=effective_lots * 2,   # simultaneous REVERSE + NO-REVERSE exposure (x_factor already applied)
@@ -386,10 +388,10 @@ def main():
 
     # Print dual-mode header
     print("\n" + "=" * 80)
-    print("  DUAL-MODE STRATEGY: REVERSE + NO-REVERSE")
+    print("  DUAL-MODE STRATEGY: NO-REVERSE + REVERSE")
     print("=" * 80)
-    print("  Instance 1: REVERSE    (Fade Breakouts)")
-    print("  Instance 2: NO-REVERSE (Follow Breakouts)")
+    print("  Instance 1: NO-REVERSE (Follow Breakouts)")
+    print("  Instance 2: REVERSE    (Fade Breakouts)")
     print("  Both instances will run in parallel with separate tracking")
     print(f"  X-Factor  : {active_x_factor}x  (risk & position sizing multiplier)")
     print("=" * 80 + "\n")
@@ -399,6 +401,17 @@ def main():
     # Failure is non-fatal: order status continues to reconcile through REST.
     if not args.paper:
         start_order_update_stream(smart_api)
+
+        # DISABLED: Closing signal monitor (user requested disable)
+        # This feature auto-closes trades when market reverses direction
+        # closing_monitor_thread = start_closing_signal_monitor(
+        #     smart_api=smart_api,
+        #     range_high=range_high,
+        #     range_low=range_low,
+        #     check_interval=30.0,
+        # )
+        # logger.info("Started closing signal monitor thread")
+        logger.info("Closing signal monitor DISABLED - trades will exit only at SL, profit targets, or EOD")
 
     # Create stop events for both instances
     reverse_stop_event = threading.Event()
@@ -449,20 +462,20 @@ def main():
         daemon=False,
     )
 
-    # Start REVERSE first, then stagger NO-REVERSE to reduce simultaneous
+    # Start NO-REVERSE first, then stagger REVERSE to reduce simultaneous
     # SmartAPI candle requests from the two strategy instances.
     thread_start_gap_seconds = 30
     try:
-        print("[*] Starting REVERSE instance...")
-        reverse_thread.start()
-        logger.info("REVERSE instance thread started")
-
-        print(f"[*] Starting NO-REVERSE instance in {thread_start_gap_seconds} seconds...")
-        logger.info(f"NO-REVERSE instance start delayed by {thread_start_gap_seconds} seconds")
-        time.sleep(thread_start_gap_seconds)
-
+        print("[*] Starting NO-REVERSE instance...")
         no_reverse_thread.start()
         logger.info("NO-REVERSE instance thread started")
+
+        print(f"[*] Starting REVERSE instance in {thread_start_gap_seconds} seconds...")
+        logger.info(f"REVERSE instance start delayed by {thread_start_gap_seconds} seconds")
+        time.sleep(thread_start_gap_seconds)
+
+        reverse_thread.start()
+        logger.info("REVERSE instance thread started")
 
         print("\n[*] Both instances are now running in parallel.")
         print("[*] Press Ctrl+C to stop both instances.\n")
@@ -511,15 +524,38 @@ def main():
             time.sleep(30)
 
         last_status_report = 0.0
+        timeout_seconds = 60  # Wait 60 seconds for natural exits, then force-close
+        start_wait = time.monotonic()
         while get_active_trade_count() > 0:
             now = time.monotonic()
             if now - last_status_report >= 60:
                 count = get_active_trade_count()
+                elapsed = now - start_wait
                 print(f"[*] Ctrl+C stopped new entries. P&L monitoring continues for {count} open trade(s); waiting for exit/flat confirmation.", flush=True)
                 last_status_report = now
             time.sleep(5)
 
+            # Force-close after timeout
+            if time.monotonic() - start_wait > timeout_seconds:
+                count = get_active_trade_count()
+                print(f"\n[!] Timeout reached after {timeout_seconds}s. Force-closing {count} open trade(s) to prevent stuck positions.", flush=True)
+                logger.warning(f"Ctrl+C timeout: Force-closing {count} open positions")
+                try:
+                    from live.daybreakout.executor import square_off_all
+                    # Close all positions for both modes
+                    for mode in ("REVERSE", "NO-REVERSE"):
+                        square_off_all(smart_api, instrument_name, is_eod=True, mode=mode)
+                        time.sleep(1)
+                    print("[+] All positions force-closed.", flush=True)
+                except Exception as e:
+                    print(f"[!] Error force-closing positions: {e}", flush=True)
+                    logger.error(f"Error force-closing positions on Ctrl+C: {e}")
+                break
+
     stop_order_update_stream()
+
+    # DISABLED: Stop the closing signal monitor (no longer started)
+    # _monitoring_state.stop_monitoring()
 
     if not reverse_thread.is_alive():
         logger.info("REVERSE instance completed")

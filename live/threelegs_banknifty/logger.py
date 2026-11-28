@@ -1,6 +1,6 @@
 """
 Logging utility for 3-Leg Options Strategy.
-Writes all logs to data/threelegs-logs folder with daily date filenames.
+Writes all logs to data/threelegs_banknifty-logs folder with daily date filenames.
 """
 
 import sys
@@ -17,20 +17,20 @@ from datetime import datetime
 
 # Paths
 DATA_DIR = ROOT / "data"
-LOG_DIR = DATA_DIR / "threelegs-logs"
+LOG_DIR = DATA_DIR / "threelegs_banknifty-logs"
 LOG_DIR.mkdir(parents=True, exist_ok=True)
 
 # Get today's date for log filename
 today = datetime.now().strftime("%Y-%m-%d")
-log_file = LOG_DIR / f"threelegs-{today}.log"
+log_file = LOG_DIR / f"threelegs_banknifty-{today}.log"
 
 
-def setup_logger(name: str = "threelegs", level: int = logging.INFO) -> logging.Logger:
+def setup_logger(name: str = "threelegs_banknifty", level: int = logging.INFO) -> logging.Logger:
     """
     Sets up and returns a logger that writes to both console and file.
 
     Args:
-        name: Logger name (default: "threelegs")
+        name: Logger name (default: "threelegs_banknifty")
         level: Logging level (default: logging.INFO)
 
     Returns:
@@ -72,12 +72,12 @@ def setup_logger(name: str = "threelegs", level: int = logging.INFO) -> logging.
 logger = setup_logger()
 
 
-def get_logger(name: str = "threelegs") -> logging.Logger:
+def get_logger(name: str = "threelegs_banknifty") -> logging.Logger:
     """
     Returns a logger instance with the specified name.
 
     Args:
-        name: Logger name (default: "threelegs")
+        name: Logger name (default: "threelegs_banknifty")
 
     Returns:
         Logger instance

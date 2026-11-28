@@ -157,10 +157,10 @@ python live/daybreakout/main.py --combination true
 A multi-leg hedged options strategy for **BANKNIFTY** with automatic spread adjustments based on P&L thresholds.
 
 ```bash
-python live/threelegs/main.py
+python live/threelegs_banknifty/main.py
 ```
 
-**Key settings** (in `live/threelegs/config.py`):
+**Key settings** (in `live/threelegs_banknifty/config.py`):
 - Spread 1: ATM ± 1000 points
 - Spread 2: ATM ± 2500 points
 - Loss threshold for adjustment: Rs. 2,000
@@ -234,11 +234,14 @@ angeltrading/
 │   │   ├── range_calculator.py# Previous day range calculation
 │   │   ├── thread_safety.py   # Thread synchronization
 │   │   └── README.md          # Detailed strategy documentation
-│   ├── threelegs/             # Three Legs Strategy
+│   ├── threelegs_banknifty/   # Three Legs Strategy (BANKNIFTY)
 │   │   ├── main.py            # Entry point
 │   │   ├── strategy.py        # Strategy logic
 │   │   ├── executor.py        # Order execution
 │   │   └── config.py          # Configuration
+│   ├── threelegs_sn/          # Three Legs SN Combination (NIFTY/SENSEX nearest expiry)
+│   │   ├── main.py            # Entry point
+│   │   └── ...
 │   └── breakoutstrategy/      # Breakout Viewer
 │       ├── viewer.py          # Visual monitoring
 │       └── breakout.py        # Breakout logic

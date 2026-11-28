@@ -157,7 +157,8 @@ def main():
     parser.add_argument("--instrument", "-i", choices=["NIFTY", "SENSEX"], default=None, help="Instrument to trade (NIFTY or SENSEX)")
     parser.add_argument("--combination", type=str2bool, nargs="?", const=True, default=None, help="Combination mode (true/false): find nearest expiry instrument and trade accordingly (default: false)")
     parser.add_argument("--structure", "-s", choices=["spread", "naked"], default=None, help="Option structure (spread or naked call/put) (default: spread)")
-    parser.add_argument("--lots", "-l", type=int, default=10, help="Number of lots to trade (default: 10)")
+    parser.add_argument("--lots", "-l", type=int, default=RISK_CONFIG.get("lots", 10), help=f"Number of lots to trade (default: {RISK_CONFIG.get('lots', 10)} from config)")
+    parser.add_argument("--x-factor", "-x", type=float, default=None, help=f"Risk/position sizing multiplier (default: {RISK_CONFIG.get('x_factor', 1.0)}x from config). Overrides RISK_CONFIG['x_factor'] for this run.")
     parser.add_argument("--high", type=float, default=None, help="Manual override for Range High")
     parser.add_argument("--low", type=float, default=None, help="Manual override for Range Low")
     parser.add_argument("--date", type=str, default=None, help="Previous trading day override (YYYY-MM-DD)")
@@ -169,6 +170,16 @@ def main():
     reverse_group.add_argument("--reverse", dest="reverse", action="store_true", default=True, help="Reverse trade direction (fade breakouts) (default: ON)")
     reverse_group.add_argument("--no-reverse", dest="reverse", action="store_false", help="Do NOT reverse trade direction (follow breakouts)")
     args = parser.parse_args()
+
+    # Apply x-factor override: if supplied via CLI, update RISK_CONFIG so both
+    # lot sizing and risk scaling use the same multiplier.
+    if args.x_factor is not None:
+        RISK_CONFIG["x_factor"] = args.x_factor
+        print(f"[*] X-Factor overridden via CLI: {args.x_factor}x")
+        logger.info(f"X-Factor overridden via CLI: {args.x_factor}x")
+    active_x_factor = RISK_CONFIG.get("x_factor", 1.0)
+    # Effective lots = base lots scaled by x_factor (minimum 1), same as main_dual.
+    effective_lots = max(1, int(args.lots * active_x_factor))
 
     # 1. Select Instrument & Structure
     combination_mode = args.combination if args.combination is not None else False
@@ -287,13 +298,13 @@ def main():
     #     return
 
     # 9. Start Strategy (pass pre-fetched gap_info so it isn't fetched again)
-    logger.info(f"Starting Day Breakout Strategy - Instrument: {instrument_name}, Structure: {structure_choice}, Lots: {args.lots}, Paper Trading: {args.paper}")
+    logger.info(f"Starting Day Breakout Strategy - Instrument: {instrument_name}, Structure: {structure_choice}, Lots: {effective_lots} (base {args.lots} x {active_x_factor}x), Paper Trading: {args.paper}")
     run_daybreakout_strategy(
         instrument_name=instrument_name,
         range_high=range_high,
         range_low=range_low,
         trading_day=trading_day,
-        lots=args.lots,
+        lots=effective_lots,
         confirmation_seconds=args.confirmation,
         smart_api=smart_api,
         paper_trade=args.paper,

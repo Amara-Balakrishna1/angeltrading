@@ -62,7 +62,8 @@ BREAKOUT_CONFIG = {
 
 # Risk Management Settings (Matching broken_call.py)
 RISK_CONFIG = {
-    "x_factor": 1,                   # Multiplier for position sizing and risk parameters (1x = base, 2x = double, etc.)
+    "lots": 12,                      # Base number of lots to trade (single source for live + backtest)
+    "x_factor": 0.5,                   # Multiplier for position sizing and risk parameters (1x = base, 2x = double, etc.)
     "max_loss": -5000.0,
     "max_profit": 50000.0,
     "profit_threshold": 3000.0,
@@ -110,16 +111,16 @@ RISK_CONFIG = {
 # Thresholds are stored as fractions (e.g. 0.003 = 0.30%)
 GAP_CONFIG = {
     # |gap%| < flat_threshold  → treated as flat open (no gap)
-    "flat_threshold":   0.0005,   # ±0.05%
+    "flat_threshold":   0.0025,   # ±0.25%
 
     # |gap%| < small_threshold → SMALL gap
-    "small_threshold":  0.0030,   # < 0.30%
+    "small_threshold":  0.0060,   # < 0.60%
 
     # |gap%| < medium_threshold → MEDIUM gap (0.30 – 0.60%)
-    "medium_threshold": 0.0060,   # < 0.60%
+    "medium_threshold": 0.0090,   # < 0.90%
 
     # |gap%| < large_threshold → LARGE gap (0.60 – 1.00%)
-    "large_threshold":  0.0100,   # < 1.00%
+    "large_threshold":  0.0120,   # < 1.20%
 
     # |gap%| >= large_threshold → VERY_LARGE gap (> 1.00%)
 
@@ -140,11 +141,11 @@ VIX_CONFIG = {
     "token": "99926017",
     "symbol": "India VIX",
     "bearish_vix_threshold": 8.0,   # If instrument is negative (BEARISH breakout) and VIX > +8%, take no reverse trade
-    "bullish_vix_threshold": -8.0,  # If instrument is positive (BULLISH breakout) and VIX <= -6%, take no reverse trade
-    # VIX-based entry delay configuration
-    "vix_increase_min": 8,        # Minimum VIX increase to trigger delay (+2% to +8%)
-    "vix_decrease_max": -8,       # Maximum VIX decrease to trigger delay (-6% to -2%)
-    "vix_delay_minutes": 15,        # Initial delay duration in minutes when VIX conditions are met
-    "vix_max_stall_minutes": 30,    # Absolute maximum stall time (cap on total delay + extensions)
-    "vix_candle_check_count": 3,    # Number of recent 15-min candles to check for low breakdown
+    "bullish_vix_threshold": -8.0,  # If instrument is positive (BULLISH breakout) and VIX <= -8%, take no reverse trade
+    # Backtest-only VIX entry delay knobs (live no longer parks/delays entries)
+    "vix_increase_min": 8,          # Backtest: min VIX increase for delay band
+    "vix_decrease_max": -8,         # Backtest: max VIX decrease for delay band
+    "vix_delay_minutes": 15,        # Backtest: initial delay duration in minutes
+    "vix_max_stall_minutes": 30,    # Backtest: absolute max stall before forced decision
+    "vix_candle_check_count": 3,    # Backtest: recent 15m candles checked at max stall
 }

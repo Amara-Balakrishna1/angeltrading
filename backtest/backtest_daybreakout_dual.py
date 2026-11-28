@@ -171,7 +171,7 @@ def main():
     parser.add_argument("--instrument", "-i", choices=["NIFTY", "SENSEX"], default="NIFTY", help="Instrument to backtest")
     parser.add_argument("--combination", type=str2bool, nargs="?", const=True, default=False, help="Combination mode (true/false): test nearest expiry instrument per day (default: false)")
     parser.add_argument("--structure", "-s", choices=["spread", "naked"], default="spread", help="Option structure")
-    parser.add_argument("--lots", "-l", type=int, default=10, help="Lots to trade")
+    parser.add_argument("--lots", "-l", type=int, default=RISK_CONFIG.get("lots", 10), help=f"Lots to trade (default: {RISK_CONFIG.get('lots', 10)} from config)")
     parser.add_argument("--x-factor", "-x", type=float, default=RISK_CONFIG.get("x_factor", 1.0), help="Position sizing multiplier (default: from RISK_CONFIG)")
     parser.add_argument("--days", "-d", type=int, default=185, help="Number of days to backtest")
     parser.add_argument("--end-date", type=str, default=None, help="End date (YYYY-MM-DD)")

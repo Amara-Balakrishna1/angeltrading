@@ -40,16 +40,16 @@ try:
 except Exception as e:
     print(f"    [FAIL] Config error: {e}")
 
-# Check threelegs
-print("\n[3] Checking live/threelegs...")
+# Check threelegs_banknifty
+print("\n[3] Checking live/threelegs_banknifty...")
 try:
-    from live.threelegs.config import INSTRUMENT_CONFIG
+    from live.threelegs_banknifty.config import INSTRUMENT_CONFIG
     print(f"    [OK] Config loaded: {list(INSTRUMENT_CONFIG.keys())}")
 except Exception as e:
     print(f"    [FAIL] Config error: {e}")
 
 try:
-    from live.threelegs.instrument_map import download_instrument_map
+    from live.threelegs_banknifty.instrument_map import download_instrument_map
     print(f"    [OK] Instrument map imported")
 except Exception as e:
     print(f"    [FAIL] Instrument map error: {e}")

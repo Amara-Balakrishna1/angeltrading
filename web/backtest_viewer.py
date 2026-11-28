@@ -1,6 +1,6 @@
 """
 Breakout Strategy Live Viewer (Light Theme with Separate BN & SENSEX Trades Tabs)
-Run:  python breakoutstrategy/viewer.py
+Run:  python web/backtest_viewer.py
 Open: http://localhost:8765
 Auto-refreshes every 5 minutes in the browser.
 """
@@ -8,8 +8,9 @@ Auto-refreshes every 5 minutes in the browser.
 import collections
 import csv
 import json
+import re
 import sys
-from datetime import datetime, time as dt_time
+from datetime import date, datetime, time as dt_time
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from urllib.parse import urlparse, parse_qs
@@ -22,7 +23,20 @@ except Exception:
     IST = timezone(timedelta(hours=5, minutes=30))
 
 
-ROOT = Path(__file__).resolve().parents[2]  # repository root (for shared data folder)
+ROOT = Path(__file__).resolve().parents[1]  # repository root (for shared data folder)
+
+# When launched as ``python web/backtest_viewer.py`` the repo root is not on
+# sys.path (only this script's directory is); put ROOT on the path so root-
+# level modules remain importable.
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+# Project deps (pyotp, SmartApi) live in the repo venv; make them importable
+# even when this viewer is launched with the system interpreter.
+VENV_SITE_PACKAGES = ROOT / ".venv" / "Lib" / "site-packages"
+if VENV_SITE_PACKAGES.exists() and str(VENV_SITE_PACKAGES) not in sys.path:
+    sys.path.insert(0, str(VENV_SITE_PACKAGES))
+
 DATA_DIR = ROOT / "data"  # shared data folder
 PORT = 8765
 MIN_BREAKOUT_AMOUNT = 3.0
@@ -887,6 +901,171 @@ def build_trades_summary_content(instrument: str = INSTR_BN) -> tuple:
     return summary + table_html, total_trades, total_pnl
 
 
+def _safe_float(value, default=None):
+    """Parse a CSV value to float, returning default for blanks/placeholders."""
+    if value is None:
+        return default
+    text = str(value).strip()
+    if not text or text in ("None", "N/A", "nan", "NaN", "—"):
+        return default
+    try:
+        return float(text)
+    except (ValueError, TypeError):
+        return default
+
+
+def _money(value) -> str:
+    """Format a P&L value as +Rs. / -Rs., or an em dash when unavailable."""
+    if value is None:
+        return "—"
+    return f"+Rs. {value:,.2f}" if value >= 0 else f"-Rs. {abs(value):,.2f}"
+
+
+def _money_class(value) -> str:
+    if value is None:
+        return ""
+    return "pnl-positive" if value >= 0 else "pnl-negative"
+
+
+_OBSERVED_PNL_RE = re.compile(r"observed\s+(-?\d+(?:\.\d+)?)")
+
+
+def _observed_pnl(reason):
+    """Extract the exact observed exit P&L from a stop-loss reason string."""
+    match = _OBSERVED_PNL_RE.search(str(reason or ""))
+    if not match:
+        return None
+    try:
+        return float(match.group(1))
+    except ValueError:
+        return None
+
+
+# Only these leg-level exit reasons embed that leg's own "observed" P&L.
+# Basket-level exits ("Basket trailing profit", "Profit target reached",
+# "Daily max profit reached") phrase their trigger as "observed X" too, but
+# X is the cumulative day P&L (realized + all open legs + hedge), not any
+# single leg's P&L — using it would corrupt the leg row and its derived
+# exit price.
+_LEG_OBSERVED_PREFIXES = ("leg 1", "leg 2", "atm trailing profit")
+
+
+def _leg_observed_pnl(reason):
+    """Observed P&L only when the reason is scoped to a single leg."""
+    text = str(reason or "").strip().lower()
+    if not text.startswith(_LEG_OBSERVED_PREFIXES):
+        return None
+    return _observed_pnl(reason)
+
+
+def _strike(value) -> str:
+    """Format a strike value without trailing .0, returning an em dash if blank."""
+    text = str(value or "").strip()
+    if not text:
+        return "—"
+    try:
+        number = float(text)
+    except (ValueError, TypeError):
+        return text
+    if number.is_integer():
+        return f"{number:,.0f}"
+    return f"{number:,.2f}"
+
+
+def _normalize_3leg_record(row: dict) -> dict:
+    """Normalize one 3-leg backtest CSV row (shared by BANKNIFTY and SN readers)."""
+    row["final_pnl"] = _safe_float(row.get("final_pnl"), 0.0) or 0.0
+
+    # Handle both old (pe_pnl) and new (hedge_pnl) column names
+    row["pe_pnl"] = _safe_float(row.get("hedge_pnl", row.get("pe_pnl")), 0.0) or 0.0
+
+    # Handle both old (pe_bought) and new (hedge_bought) column names
+    pe_bought_str = (row.get("hedge_bought") or row.get("pe_bought") or "False").strip()
+    row["pe_bought"] = pe_bought_str.lower() == "true"
+
+    # Per-leg P&L (written by newer backtests; absent in older CSVs)
+    row["leg_atm_pnl"] = _safe_float(row.get("leg_atm_pnl"))
+    row["leg_spread_1_pnl"] = _safe_float(row.get("leg_spread_1_pnl"))
+    row["leg_spread_2_pnl"] = _safe_float(row.get("leg_spread_2_pnl"))
+
+    # Spread 1 stop-loss event
+    row["leg_1_exited"] = (row.get("leg_1_exited") or "").strip().lower() == "true"
+    row["leg_1_exit_time"] = (row.get("leg_1_exit_time") or "").strip()
+
+    # Spread 2 stop-loss event
+    row["leg_2_exited"] = (row.get("leg_2_exited") or "").strip().lower() == "true"
+    row["leg_2_exit_time"] = (row.get("leg_2_exit_time") or "").strip()
+
+    # ATM trailing-profit exit event
+    row["atm_exited"] = (row.get("atm_exited") or "").strip().lower() == "true"
+    row["atm_exit_time"] = (row.get("atm_exit_time") or "").strip()
+
+    # Entry prices (used to show per-leg entry levels)
+    row["entry_atm_val"] = _safe_float(row.get("entry_atm"))
+    row["entry_spread_1_val"] = _safe_float(row.get("entry_spread_1"))
+    row["entry_spread_2_val"] = _safe_float(row.get("entry_spread_2"))
+
+    # Timing / hedge metadata for the leg-by-leg table
+    row["entry_time_val"] = (row.get("entry_time") or "09:30").strip()
+    row["final_time_val"] = (row.get("final_time") or row.get("exit_time") or "15:10").strip()
+    row["hedge_buy_time_val"] = (row.get("hedge_buy_time") or "11:00").strip()
+    row["hedge_trigger_reason_val"] = (row.get("hedge_trigger_reason") or "").strip()
+    row["hedge_entry_price_val"] = _safe_float(row.get("hedge_entry_price"))
+    row["hedge_multiplier_val"] = _safe_float(row.get("hedge_multiplier"), 2.0) or 2.0
+    # Hedge stop-loss event (newer backtests)
+    row["hedge_exited"] = (row.get("hedge_exited") or "").strip().lower() == "true"
+    row["hedge_exit_time_val"] = (row.get("hedge_exit_time") or "").strip()
+    row["hedge_exit_pnl_val"] = _safe_float(row.get("hedge_exit_pnl"))
+    row["total_quantity_val"] = _safe_float(row.get("total_quantity"), 0.0) or 0.0
+
+    # Day-level exit (hard stop-loss or normal market-close exit)
+    row["exit_triggered"] = (row.get("exit_triggered") or "").strip().lower() == "true"
+    row["exit_reason_val"] = (row.get("exit_reason") or "").strip()
+
+    # Reversal metadata: realized P&L booked on the closed pre-reversal legs
+    row["reversed_flag"] = (row.get("reversed") or "").strip().lower() == "true"
+    row["realized_pnl_val"] = _safe_float(row.get("realized_pnl"))
+
+    # Older exports booked stop-loss exits at the configured limit.
+    # Replace those with the exact observed P&L from the reason string
+    # so day totals and monthly aggregates reflect the real loss.
+    # Segment rows (re-entry/reversal) already carry exact per-leg P&L —
+    # applying the correction there would double-count it.
+    is_segment_row = bool((row.get("segment_kind") or "").strip())
+    for flag_key, pnl_key, reason_key in (
+        ("atm_exited", "atm_exit_pnl", "atm_exit_reason"),
+        ("leg_1_exited", "leg_1_exit_pnl", "leg_1_exit_reason"),
+        ("leg_2_exited", "leg_2_exit_pnl", "leg_2_exit_reason"),
+        ("hedge_exited", "hedge_exit_pnl", "hedge_exit_reason"),
+    ):
+        if is_segment_row or not row.get(flag_key):
+            continue
+        # Only leg-level stop exits embed a leg "observed" P&L. Basket
+        # trailing / full-basket exit reasons carry the TOTAL P&L in the
+        # same "observed" phrasing — correcting with those double-counts.
+        reason_text = (row.get(reason_key) or "").lower()
+        if "stop-loss" not in reason_text and "sl triggered" not in reason_text:
+            continue
+        observed = _observed_pnl(row.get(reason_key))
+        recorded = _safe_float(row.get(pnl_key))
+        if observed is not None and recorded is not None:
+            row["final_pnl"] += observed - recorded
+
+    # Spread 2 adjustment rows (newer exports store JSON, older exports only a count)
+    adjustment_details = []
+    raw_adjustments = row.get("spread_adjustments_json") or ""
+    if raw_adjustments.strip():
+        try:
+            parsed = json.loads(raw_adjustments)
+            if isinstance(parsed, list):
+                adjustment_details = parsed
+        except (ValueError, TypeError):
+            adjustment_details = []
+    row["spread_adjustment_details"] = adjustment_details
+
+    return row
+
+
 def read_3leg_backtest_summary() -> tuple:
     """Read BANKNIFTY 3-leg backtest CSV data."""
     candidates = list(DATA_DIR.glob("backtest_3leg_BANKNIFTY_*.csv"))
@@ -900,24 +1079,7 @@ def read_3leg_backtest_summary() -> tuple:
     with open(csv_file, mode="r", encoding="utf-8") as f:
         reader = csv.DictReader(f)
         for row in reader:
-            try:
-                # Safely convert P&L values, handling empty strings and None
-                final_pnl_str = row.get("final_pnl", "").strip()
-
-                # Handle both old (pe_pnl) and new (hedge_pnl) column names
-                pe_pnl_str = row.get("pe_pnl", row.get("hedge_pnl", "")).strip()
-
-                # Handle both old (pe_bought) and new (hedge_bought) column names
-                pe_bought_str = row.get("pe_bought", row.get("hedge_bought", "False")).strip()
-
-                row["final_pnl"] = float(final_pnl_str) if final_pnl_str and final_pnl_str not in ("", "None", "N/A") else 0.0
-                row["pe_pnl"] = float(pe_pnl_str) if pe_pnl_str and pe_pnl_str not in ("", "None", "N/A") else 0.0
-                row["pe_bought"] = pe_bought_str.lower() == "true"
-            except (ValueError, TypeError):
-                row["final_pnl"] = 0.0
-                row["pe_pnl"] = 0.0
-                row["pe_bought"] = False
-            records.append(row)
+            records.append(_normalize_3leg_record(row))
 
     return records, csv_file.name
 
@@ -961,6 +1123,24 @@ def read_daybreakout_summary(instrument: str) -> tuple:
                     records.append(row)
             break
     return records, found_file
+
+
+def read_pattern_backtest(instrument: str) -> tuple:
+    """Read pattern-strategy trades CSV (backtest_pattern_<INST>.csv)."""
+    instr = instrument.upper()
+    csv_file = DATA_DIR / f"backtest_pattern_{instr}.csv"
+    if not csv_file.is_file():
+        return [], None
+    records = []
+    with open(csv_file, mode="r", encoding="utf-8") as f:
+        reader = csv.DictReader(f)
+        for row in reader:
+            try:
+                row["pnl"] = float(row.get("pnl", 0.0))
+            except (ValueError, TypeError):
+                row["pnl"] = 0.0
+            records.append(row)
+    return records, csv_file.name
 
 
 def read_dual_mode_trades(instrument: str = "NIFTY", for_date: str = None) -> tuple:
@@ -1007,9 +1187,18 @@ def read_dual_mode_trades(instrument: str = "NIFTY", for_date: str = None) -> tu
     return reverse_records, no_reverse_records
 
 
-def build_3leg_summary_content() -> tuple:
-    """Build 3-leg strategy summary with P&L breakdown and monthly analysis."""
-    records, fn = read_3leg_backtest_summary()
+def build_3leg_summary_content(records: list = None, fn: str = None,
+                               strategy_label: str = "3-Leg BANKNIFTY with Hedge",
+                               show_instrument: bool = False) -> tuple:
+    """Build 3-leg strategy summary with P&L breakdown and monthly analysis.
+
+    Shared renderer for the BANKNIFTY and SN Combination tabs. Pass
+    ``records``/``fn`` to render a different dataset; ``show_instrument``
+    adds the per-day instrument badge and per-instrument summary items
+    (used by the SN combination tab).
+    """
+    if records is None or fn is None:
+        records, fn = read_3leg_backtest_summary()
 
     if not records:
         empty_html = f"""
@@ -1031,21 +1220,34 @@ def build_3leg_summary_content() -> tuple:
         # Include if there's an ATM strike or entry price (meaning a trade was entered)
         if atm_strike or entry_atm:
             valid_records.append(r)
-    total_days = len(valid_records)
+    # Days with re-entries/reversals emit one CSV row per trade segment;
+    # day-level stats must group rows by date before counting.
+    day_groups = {}
+    for r in valid_records:
+        day_groups.setdefault(r.get("date", ""), []).append(r)
+    day_pnl = {
+        d: sum(x["final_pnl"] for x in rs) for d, rs in day_groups.items()
+    }
+    day_pe_pnl = {
+        d: sum(x["pe_pnl"] for x in rs) for d, rs in day_groups.items()
+    }
+    day_pe_bought = {
+        d: any(x["pe_bought"] for x in rs) for d, rs in day_groups.items()
+    }
+    total_days = len(day_groups)
 
     # Calculate totals
-    total_pnl = sum(r["final_pnl"] for r in valid_records)
-    total_hedge_pnl = sum(r["pe_pnl"] for r in valid_records)
+    total_pnl = sum(day_pnl.values())
+    total_hedge_pnl = sum(day_pe_pnl.values())
     total_trade_pnl = total_pnl - total_hedge_pnl
 
-    wins = sum(1 for r in valid_records if r["final_pnl"] > 0)
-    losses = sum(1 for r in valid_records if r["final_pnl"] < 0)
-    pe_hedge_days = sum(1 for r in valid_records if r["pe_bought"])
+    wins = sum(1 for v in day_pnl.values() if v > 0)
+    losses = sum(1 for v in day_pnl.values() if v < 0)
+    pe_hedge_days = sum(1 for d in day_groups if day_pe_bought[d])
 
     # Monthly aggregation
     monthly_data = {}
-    for r in valid_records:
-        date_str = r.get("date", "")
+    for date_str, day_pnl_val in day_pnl.items():
         if date_str:
             try:
                 # Parse date (YYYY-MM-DD format)
@@ -1053,51 +1255,433 @@ def build_3leg_summary_content() -> tuple:
                 if len(parts) == 3:
                     year_month = f"{parts[0]}-{parts[1]}"
                     if year_month not in monthly_data:
-                        monthly_data[year_month] = {"days": 0, "pnl": 0.0, "trade_pnl": 0.0, "hedge_pnl": 0.0, "wins": 0, "losses": 0}
+                        monthly_data[year_month] = {"days": 0, "pnl": 0.0, "trade_pnl": 0.0, "hedge_pnl": 0.0, "hedge_saved": 0, "wins": 0, "losses": 0}
                     monthly_data[year_month]["days"] += 1
-                    monthly_data[year_month]["pnl"] += r["final_pnl"]
-                    monthly_data[year_month]["trade_pnl"] += (r["final_pnl"] - r["pe_pnl"])
-                    monthly_data[year_month]["hedge_pnl"] += r["pe_pnl"]
-                    if r["final_pnl"] > 0:
+                    monthly_data[year_month]["pnl"] += day_pnl_val
+                    monthly_data[year_month]["trade_pnl"] += (day_pnl_val - day_pe_pnl[date_str])
+                    monthly_data[year_month]["hedge_pnl"] += day_pe_pnl[date_str]
+                    if day_pe_bought[date_str] and day_pe_pnl[date_str] > 0:
+                        monthly_data[year_month]["hedge_saved"] += 1
+                    if day_pnl_val > 0:
                         monthly_data[year_month]["wins"] += 1
-                    elif r["final_pnl"] < 0:
+                    elif day_pnl_val < 0:
                         monthly_data[year_month]["losses"] += 1
             except (ValueError, IndexError):
                 pass
 
-    # Build daily table
+    # Hedge effectiveness / day-quality stats
+    hedge_saved_days = sum(
+        1 for d in day_groups if day_pe_bought[d] and day_pe_pnl[d] > 0
+    )
+    hedge_saved_profit = sum(
+        day_pe_pnl[d] for d in day_groups if day_pe_bought[d] and day_pe_pnl[d] > 0
+    )
+    breakeven_days = sum(1 for v in day_pnl.values() if v == 0)
+    has_leg_pnl = any(
+        r.get("leg_atm_pnl") is not None
+        or r.get("leg_spread_1_pnl") is not None
+        or r.get("leg_spread_2_pnl") is not None
+        for r in valid_records
+    )
+
+    def _leg_end_price(entry, pnl, qty, is_short):
+        """Derive the mark price at exit from the leg P&L."""
+        if entry is None or pnl is None or not qty:
+            return None
+        return entry - (pnl / qty) if is_short else entry + (pnl / qty)
+
+    def _fmt_time(value):
+        text = str(value or "").strip()
+        return text or "—"
+
+    def _fmt_price(value):
+        return f"{value:,.2f}" if value is not None else "—"
+
+    def _leg_cells(label, start_time, start_price, end_time, end_price, pnl, note="", extra_style=""):
+        note_html = (
+            f'<div style="font-size:10px;color:var(--text-muted);margin-top:2px;">{note}</div>'
+            if note else ""
+        )
+        pnl_text = _money(pnl) if pnl is not None else "—"
+        return (
+            f'<td style="text-align:left;font-weight:600;{extra_style}">{label}{note_html}</td>'
+            f'<td class="mono" style="{extra_style}">{_fmt_time(start_time)}</td>'
+            f'<td class="mono" style="{extra_style}">{_fmt_price(start_price)}</td>'
+            f'<td class="mono" style="{extra_style}">{_fmt_time(end_time)}</td>'
+            f'<td class="mono" style="{extra_style}">{_fmt_price(end_price)}</td>'
+            f'<td class="mono pnl-cell {_money_class(pnl)}" style="{extra_style}">{pnl_text}</td>'
+        )
+
+    def _exit_badge(exited, reason):
+        """Classify a leg/day exit into a badge, like the dual backtest summary."""
+        if not exited:
+            return ('<span class="badge-neutral">EOD</span>', "held to close")
+        r = (reason or "").lower()
+        if "trailing" in r:
+            return ('<span class="badge-success">Trailing Profit</span>', "Trailing Profit")
+        if "stop" in r or "sl triggered" in r:
+            return ('<span class="badge-danger">Fixed Loss SL</span>', "Fixed Loss SL")
+        if "spread 2" in r and ("<=" in r or ">=" in r):
+            return ('<span class="badge-neutral">Spread Converged</span>', "Spread Converged")
+        if "reversal" in r:
+            return ('<span class="badge-neutral">Reversed</span>', "Reversed")
+        return ('<span class="badge-neutral">Exited</span>', "Exited")
+
+    def _exit_why(exited, reason, exit_time, final_time, badge_text, day_exit=False):
+        """One-line explanation of why a leg/day ended the way it did."""
+        if not exited:
+            if day_exit:
+                return f"closed at day exit @ {_fmt_time(final_time)}"
+            return f"held to {_fmt_time(final_time)}"
+        obs = _leg_observed_pnl(reason)
+        detail = f" — observed {_money(obs)}" if obs is not None else ""
+        return f"{badge_text} @ {_fmt_time(exit_time)}{detail}"
+
+    # Build the daily table as: Date | Leg | Start Time | Start Price | End Time | End Price | Day P&L
+    # Each trade expands into ATM, Spread 1, Spread 2 (+ adjustment rows), Hedge, separator, day P&L.
     table_rows_html = ""
     for r in valid_records:
-        pnl_val = r["final_pnl"]
-        hedge_pnl_val = r["pe_pnl"]
-        trade_pnl_val = pnl_val - hedge_pnl_val
-        hedge_bought = r["pe_bought"]
-        leg = r.get("side", "CE")  # Get the leg type (CE or PE)
+        # DAY P&L is cumulative through this segment: final_pnl carries only
+        # the segment's own P&L, while realized_pnl_val holds the P&L booked
+        # by earlier segments (populated only on the day's last segment row,
+        # so earlier rows still show their own running total).
+        pnl_val = r["final_pnl"] + (r.get("realized_pnl_val") or 0.0)
 
-        pnl_class = "pnl-positive" if pnl_val >= 0 else "pnl-negative"
-        pnl_badge = f"+Rs. {pnl_val:,.2f}" if pnl_val >= 0 else f"-Rs. {abs(pnl_val):,.2f}"
+        side = (r.get("side") or "CE").strip().upper() or "CE"
+        leg_class = "badge-success" if side == "CE" else "badge-danger"
+        side_badge = f'<span class="{leg_class}">{side}</span>'
 
-        hedge_pnl_class = "pnl-positive" if hedge_pnl_val >= 0 else "pnl-negative"
-        hedge_pnl_badge = f"+Rs. {hedge_pnl_val:,.2f}" if hedge_pnl_val >= 0 else f"-Rs. {abs(hedge_pnl_val):,.2f}"
+        qty = r.get("total_quantity_val") or 0.0
+        entry_time = r.get("entry_time_val") or "09:30"
+        final_time = r.get("final_time_val") or r.get("exit_time") or "15:10"
 
-        trade_pnl_class = "pnl-positive" if trade_pnl_val >= 0 else "pnl-negative"
-        trade_pnl_badge = f"+Rs. {trade_pnl_val:,.2f}" if trade_pnl_val >= 0 else f"-Rs. {abs(trade_pnl_val):,.2f}"
+        atm_entry = r.get("entry_atm_val")
+        s1_entry = r.get("entry_spread_1_val")
+        s2_entry = r.get("entry_spread_2_val")
+        atm_pnl = r.get("leg_atm_pnl")
+        s1_pnl = r.get("leg_spread_1_pnl")
+        s2_pnl = r.get("leg_spread_2_pnl")
 
-        hedge_badge = '<span class="badge-success">YES</span>' if hedge_bought else '<span class="badge-neutral">NO</span>'
+        # Spread 2 may have been rolled; use the latest adjustment entry price
+        # as the basis for the final leg mark.
+        adjustments = r.get("spread_adjustment_details") or []
+        latest_s2_entry = s2_entry
+        s2_realized_total = 0.0
+        for adj in adjustments:
+            adj_new_entry = _safe_float(adj.get("new_entry_price"))
+            if adj_new_entry is not None:
+                latest_s2_entry = adj_new_entry
+            adj_realized = _safe_float(adj.get("realized_pnl"))
+            if adj_realized is not None:
+                s2_realized_total += adj_realized
 
-        # Leg badge color
-        leg_class = "badge-success" if leg == "CE" else "badge-danger"
-        leg_badge = f'<span class="{leg_class}">{leg}</span>'
+        # leg_spread_2_pnl now includes realized adjustment P&L. Separate the
+        # current open leg's mark so its start/end price stays accurate; the
+        # realized part is shown on the adjustment rows.
+        s2_current_pnl = s2_pnl
+        if s2_current_pnl is not None and adjustments:
+            s2_current_pnl = s2_current_pnl - s2_realized_total
 
-        table_rows_html += f"""
-        <tr>
-          <td>{r.get('date', '')}</td>
-          <td>{leg_badge}</td>
-          <td class="mono pnl-cell {pnl_class}"><strong>{pnl_badge}</strong></td>
-          <td class="mono pnl-cell {trade_pnl_class}">{trade_pnl_badge}</td>
-          <td class="mono pnl-cell {hedge_pnl_class}">{hedge_pnl_badge}</td>
-          <td>{hedge_badge}</td>
-        </tr>"""
+        atm_end_time = r.get("atm_exit_time") if r.get("atm_exited") else final_time
+        s1_end_time = r.get("leg_1_exit_time") if r.get("leg_1_exited") else final_time
+        s2_end_time = r.get("leg_2_exit_time") if r.get("leg_2_exited") else final_time
+
+        atm_end_price = _leg_end_price(atm_entry, atm_pnl, qty, is_short=False)
+        s1_end_price = _leg_end_price(s1_entry, s1_pnl, qty, is_short=True)
+        s2_end_price = _leg_end_price(latest_s2_entry, s2_current_pnl, qty, is_short=True)
+
+        hedge_pnl = r.get("pe_pnl")
+        hedge_bought = r.get("pe_bought")
+        hedge_entry = r.get("hedge_entry_price_val")
+        hedge_mult = r.get("hedge_multiplier_val") or 2.0
+        hedge_end_price = _leg_end_price(
+            hedge_entry, hedge_pnl, qty * hedge_mult, is_short=False
+        )
+
+        # Use the exact P&L observed when a stop triggered. Older CSV exports
+        # stored the configured limit in the leg columns, so recover the
+        # observed value from the reason text.
+        atm_obs = _leg_observed_pnl(r.get("atm_exit_reason")) if r.get("atm_exited") else None
+        s1_obs = _leg_observed_pnl(r.get("leg_1_exit_reason")) if r.get("leg_1_exited") else None
+        s2_obs = _leg_observed_pnl(r.get("leg_2_exit_reason")) if r.get("leg_2_exited") else None
+        hedge_obs = _leg_observed_pnl(r.get("hedge_exit_reason")) if r.get("hedge_exited") else None
+
+        atm_disp_pnl = atm_obs if atm_obs is not None else atm_pnl
+        s1_disp_pnl = s1_obs if s1_obs is not None else s1_pnl
+        s2_current_disp = s2_obs if s2_obs is not None else s2_current_pnl
+        s2_disp_pnl = (
+            s2_current_disp + s2_realized_total
+            if s2_current_disp is not None else s2_pnl
+        )
+        hedge_disp_pnl = hedge_obs if hedge_obs is not None else hedge_pnl
+
+        # Recompute the displayed prices from the exact exit P&L.
+        atm_end_price = _leg_end_price(atm_entry, atm_disp_pnl, qty, is_short=False)
+        s1_end_price = _leg_end_price(s1_entry, s1_disp_pnl, qty, is_short=True)
+        s2_end_price = _leg_end_price(latest_s2_entry, s2_current_disp, qty, is_short=True)
+        hedge_end_price = _leg_end_price(
+            hedge_entry, hedge_disp_pnl, qty * hedge_mult, is_short=False
+        )
+
+        # Strike/type labels + exit badges for each leg
+        atm_strike_v = _safe_float(r.get("atm_strike"))
+        s1_strike_v = _safe_float(r.get("strike_1"))
+        s2_strike_v = _safe_float(r.get("final_spread_2")) or _safe_float(r.get("strike_2"))
+        s2_disabled = str(r.get("spread_2_enabled") or "").strip().lower() == "false"
+
+        # Day-level exit classification: legs closed by the day exit (not by
+        # their own stop) inherit the day badge instead of showing EOD.
+        day_exit_triggered = r.get("exit_triggered")
+        day_badge_html, day_badge_text = _exit_badge(
+            day_exit_triggered, r.get("exit_reason_val")
+        )
+
+        def _leg_badge_info(exited, reason):
+            if exited:
+                return _exit_badge(True, reason)
+            if day_exit_triggered:
+                return day_badge_html, day_badge_text
+            return _exit_badge(False, None)
+
+        atm_badge, atm_badge_text = _leg_badge_info(r.get("atm_exited"), r.get("atm_exit_reason"))
+        s1_badge, s1_badge_text = _leg_badge_info(r.get("leg_1_exited"), r.get("leg_1_exit_reason"))
+        s2_badge, s2_badge_text = _leg_badge_info(r.get("leg_2_exited"), r.get("leg_2_exit_reason"))
+
+        def _leg_note(exited, exit_time, badge_text):
+            if exited:
+                return f"{badge_text} @ {_fmt_time(exit_time)}"
+            if day_exit_triggered:
+                return f"day exit @ {_fmt_time(final_time)}"
+            return f"held to {_fmt_time(final_time)}"
+
+        row_cells = [
+            _leg_cells(
+                f'ATM ({side} {_strike(atm_strike_v)}) {atm_badge}',
+                entry_time, atm_entry, atm_end_time, atm_end_price, atm_disp_pnl,
+                note=_leg_note(r.get("atm_exited"), atm_end_time, atm_badge_text),
+            ),
+            _leg_cells(
+                f'Spread 1 ({side} {_strike(s1_strike_v)}) {s1_badge}',
+                entry_time, s1_entry, s1_end_time, s1_end_price, s1_disp_pnl,
+                note=_leg_note(r.get("leg_1_exited"), s1_end_time, s1_badge_text),
+            ),
+            _leg_cells(
+                f'Spread 2 ({side} {_strike(s2_strike_v)}) {s2_badge}',
+                entry_time, s2_entry, s2_end_time, s2_end_price, s2_current_disp,
+                note=(
+                    "disabled (2-leg mode)" if s2_disabled
+                    else _leg_note(r.get("leg_2_exited"), s2_end_time, s2_badge_text)
+                ),
+            ),
+        ]
+
+        # Realized P&L booked on earlier segments of the day (reversal or
+        # re-entry), shown first so leg rows + this row add up to the day P&L.
+        realized = r.get("realized_pnl_val")
+        if realized:
+            realized_end_time = None
+            if r.get("reversed_flag"):
+                init_side = "PE" if side == "CE" else "CE"
+                rev_time = _fmt_time(r.get("reversal_time"))
+                realized_label = f"↳ Reversed {init_side} basket"
+                realized_note = f"closed @ {rev_time}"
+                realized_end_time = r.get("reversal_time")
+            else:
+                realized_label = "↳ Prior basket(s) realized"
+                realized_note = "booked before this segment"
+            row_cells.insert(0, _leg_cells(
+                realized_label,
+                entry_time, None, realized_end_time, None, realized,
+                note=realized_note,
+                extra_style="color:var(--text-muted);",
+            ))
+
+        # Spread 2 adjustment rows
+        for idx, adj in enumerate(adjustments, 1):
+            old_strike = _strike(adj.get("old_spread_2"))
+            new_strike = _strike(adj.get("new_spread_2"))
+            row_cells.append(_leg_cells(
+                f"↳ Spread 2 adjustment {idx} ({old_strike} → {new_strike})",
+                adj.get("time"),
+                _safe_float(adj.get("old_entry_price")),
+                adj.get("time"),
+                _safe_float(adj.get("new_entry_price")),
+                _safe_float(adj.get("realized_pnl")),
+                extra_style="color:var(--text-muted);",
+            ))
+
+        # Older CSV exports only have the adjustment count, not the details.
+        if not adjustments:
+            start_strike = _safe_float(r.get("strike_2"))
+            final_strike = _safe_float(r.get("final_spread_2"))
+            if start_strike is not None and final_strike is not None and start_strike != final_strike:
+                row_cells.append(_leg_cells(
+                    f"↳ Spread 2 adjusted ({_strike(start_strike)} → {_strike(final_strike)})",
+                    "—", None, "—", None, None,
+                    note="time/price not available in this CSV export",
+                    extra_style="color:var(--text-muted);",
+                ))
+
+        hedge_badge, hedge_badge_text = _exit_badge(r.get("hedge_exited"), r.get("hedge_exit_reason"))
+        if hedge_bought:
+            hedge_label = (
+                f"Hedge ({r.get('hedge_type') or 'PE'} "
+                f"{_strike(r.get('hedge_strike'))}) {hedge_badge}"
+            )
+            hedge_end_time = r.get("hedge_exit_time_val") or final_time
+            hedge_note = f"{hedge_mult:g}x quantity"
+            if r.get("hedge_exited"):
+                hedge_note += f" • {hedge_badge_text} @ {_fmt_time(hedge_end_time)}"
+            else:
+                hedge_note += f" • held to {_fmt_time(hedge_end_time)}"
+            row_cells.append(_leg_cells(
+                hedge_label,
+                r.get("hedge_buy_time_val") or "11:00",
+                hedge_entry,
+                hedge_end_time,
+                hedge_end_price,
+                hedge_disp_pnl,
+                note=hedge_note,
+            ))
+        else:
+            row_cells.append(
+                '<td style="text-align:left;font-weight:600;color:var(--text-muted);">'
+                f'Hedge (—) <span class="badge-neutral">Not bought</span></td>'
+                '<td class="mono" style="color:var(--text-muted);">—</td>'
+                '<td class="mono" style="color:var(--text-muted);">—</td>'
+                '<td class="mono" style="color:var(--text-muted);">—</td>'
+                '<td class="mono" style="color:var(--text-muted);">—</td>'
+                '<td class="mono" style="color:var(--text-muted);">Not bought</td>'
+            )
+
+        # Hedge decision explanation: why the hedge was bought, or why not.
+        hedge_buy_event = None
+        for adj in adjustments:
+            if str(adj.get("type", "")).strip().upper() in ("CE_HEDGE", "PE_HEDGE"):
+                hedge_buy_event = adj
+                break
+
+        if hedge_bought:
+            buy_time = _fmt_time(r.get("hedge_buy_time_val") or "11:00")
+            trigger_reason = str(r.get("hedge_trigger_reason_val") or "").strip()
+            if not trigger_reason:
+                trigger_reason = str((hedge_buy_event or {}).get("reason") or "").strip()
+            hedge_bits = [f"<strong>Hedge: bought @ {buy_time}</strong>"]
+            hedge_bits.append(
+                trigger_reason or "trigger reason not recorded in this CSV"
+            )
+            if r.get("hedge_exited"):
+                hedge_bits.append(
+                    f"stopped @ {_fmt_time(r.get('hedge_exit_time_val'))} "
+                    f"({_money(hedge_disp_pnl)})"
+                )
+            else:
+                hedge_bits.append(f"held to close ({_money(hedge_disp_pnl)})")
+        else:
+            why_not = []
+            trigger_desc = "the configured Spread 1 profit trigger (+Rs. 5,000 x-factor)"
+            if r.get("leg_1_exited"):
+                why_not.append(
+                    f"Spread 1 stopped at {_money(s1_disp_pnl)} without ever showing a "
+                    f"profit above {trigger_desc} at a monitoring checkpoint"
+                )
+            else:
+                why_not.append(
+                    f"Spread 1 never showed a profit above {trigger_desc} "
+                    f"at a monitoring checkpoint"
+                )
+
+            pnl_1100 = _safe_float(r.get("pnl_11_00"))
+            if pnl_1100 is not None:
+                if pnl_1100 < 0:
+                    why_not.append(
+                        f"total P&L at 11:00 was {_money(pnl_1100)} "
+                        f"but no hedge entry was recorded in this CSV"
+                    )
+                else:
+                    why_not.append(
+                        f"total P&L at 11:00 was {_money(pnl_1100)} (not negative)"
+                    )
+            elif final_time and final_time < "11:00":
+                why_not.append(
+                    f"day ended at {_fmt_time(final_time)} before the 11:00 rule"
+                )
+
+            hedge_bits = [
+                "<strong>Hedge: not bought</strong> — " + "; ".join(why_not)
+            ]
+
+        # Per-leg exit explanations first, then the hedge decision.
+        hedge_end_time = r.get("hedge_exit_time_val") or final_time
+        leg_explain = [
+            f"<strong>ATM ({side} {_strike(atm_strike_v)})</strong>: "
+            + _exit_why(r.get("atm_exited"), r.get("atm_exit_reason"),
+                        atm_end_time, final_time, atm_badge_text,
+                        day_exit=bool(day_exit_triggered)),
+            f"<strong>Spread 1 ({side} {_strike(s1_strike_v)})</strong>: "
+            + _exit_why(r.get("leg_1_exited"), r.get("leg_1_exit_reason"),
+                        s1_end_time, final_time, s1_badge_text,
+                        day_exit=bool(day_exit_triggered)),
+            (
+                "<strong>Spread 2</strong>: disabled (2-leg mode)"
+                if s2_disabled else
+                f"<strong>Spread 2 ({side} {_strike(s2_strike_v)})</strong>: "
+                + _exit_why(r.get("leg_2_exited"), r.get("leg_2_exit_reason"),
+                            s2_end_time, final_time, s2_badge_text,
+                            day_exit=bool(day_exit_triggered))
+            ),
+        ]
+        if str(r.get("reversed") or "").strip().lower() == "true":
+            leg_explain.append(
+                f"<strong>Reversal</strong>: {r.get('reversal_reason') or 'side flipped'}"
+                + (f" @ {_fmt_time(r.get('reversal_time'))}" if r.get("reversal_time") else "")
+            )
+        hedge_bits = leg_explain + hedge_bits
+
+        row_cells.append(
+            '<td colspan="6" style="padding:6px 8px 0;border-bottom:none;'
+            'font-size:11px;line-height:1.8;color:var(--text-muted);">'
+            + ' <span style="color:var(--border);">&bull;</span> '.join(hedge_bits)
+            + '</td>'
+        )
+
+        # Separator line between the legs and the day total
+        row_cells.append(
+            '<td colspan="6" style="padding:0 8px;border-bottom:none;">'
+            '<hr style="border:none;border-top:1px dashed var(--border);margin:4px 0;"></td>'
+        )
+
+        # The date cell spans every row of this trade, including the day P&L row.
+        inst_badge_html = ""
+        if show_instrument:
+            inst_name = (r.get("instrument") or "").strip().upper()
+            if inst_name:
+                inst_badge_html = (
+                    f'<div style="margin-top:4px;"><span class="badge-neutral">{inst_name}</span></div>'
+                )
+        date_cell = (
+            f'<td rowspan="{len(row_cells) + 1}" '
+            f'style="vertical-align:top;white-space:nowrap;background:var(--surface2);'
+            f'border-right:1px solid var(--border);">'
+            f'<strong>{r.get("date", "")}</strong>'
+            f'{inst_badge_html}'
+            f'<div style="margin-top:4px;">{side_badge}</div></td>'
+        )
+        table_rows_html += f'<tr class="trade-start">{date_cell}{row_cells[0]}</tr>'
+        for cells in row_cells[1:]:
+            table_rows_html += f"<tr>{cells}</tr>"
+
+        day_class = _money_class(pnl_val)
+        day_badge, _ = _exit_badge(r.get("exit_triggered"), r.get("exit_reason_val"))
+        table_rows_html += (
+            '<tr class="trade-day-pnl" style="background:var(--surface2);">'
+            '<td colspan="5" style="text-align:right;font-weight:700;padding-top:8px;padding-bottom:10px;">'
+            f'DAY P&amp;L {day_badge}</td>'
+            f'<td class="mono pnl-cell {day_class}" '
+            'style="font-weight:700;padding-top:8px;padding-bottom:10px;">'
+            f'{_money(pnl_val)}</td>'
+            '</tr>'
+        )
 
     # Build monthly table
     monthly_rows_html = ""
@@ -1120,9 +1704,10 @@ def build_3leg_summary_content() -> tuple:
         <tr>
           <td><strong>{month}</strong></td>
           <td class="mono">{m_data['days']}</td>
-          <td class="mono pnl-cell {m_pnl_class}"><strong>{m_pnl_badge}</strong></td>
           <td class="mono pnl-cell {m_trade_pnl_class}">{m_trade_pnl_badge}</td>
           <td class="mono pnl-cell {m_hedge_pnl_class}">{m_hedge_pnl_badge}</td>
+          <td class="mono pnl-cell {m_pnl_class}"><strong>{m_pnl_badge}</strong></td>
+          <td class="mono">{m_data['hedge_saved']}</td>
           <td class="mono"><span style="color:var(--green);">{m_data['wins']}</span></td>
           <td class="mono"><span style="color:var(--red);">{m_data['losses']}</span></td>
         </tr>"""
@@ -1136,21 +1721,54 @@ def build_3leg_summary_content() -> tuple:
     total_hedge_pnl_class = "pnl-positive" if total_hedge_pnl >= 0 else "pnl-negative"
     total_hedge_pnl_formatted = f"+Rs. {total_hedge_pnl:,.2f}" if total_hedge_pnl >= 0 else f"-Rs. {abs(total_hedge_pnl):,.2f}"
 
+    hedge_saved_profit_class = "pnl-positive" if hedge_saved_profit >= 0 else "pnl-negative"
+
     win_rate = (wins / total_days * 100) if total_days else 0.0
+
+    # Per-instrument breakdown (SN combination tab)
+    inst_items = ""
+    if show_instrument:
+        inst_stats = {}
+        inst_seen_days = set()
+        for r in valid_records:
+            name = (r.get("instrument") or "").strip().upper()
+            if not name:
+                continue
+            st = inst_stats.setdefault(name, {"days": 0, "pnl": 0.0})
+            st["pnl"] += r["final_pnl"]
+            day_key = (name, r.get("date", ""))
+            if day_key not in inst_seen_days:
+                inst_seen_days.add(day_key)
+                st["days"] += 1
+        inst_items = "".join(
+            f'<span class="s-item"><span class="s-lbl">{name}</span>'
+            f'<strong>{st["days"]}d · {_money(st["pnl"])}</strong></span>'
+            for name, st in sorted(inst_stats.items())
+        )
 
     summary = f"""
     <div class="summary-bar">
-      <span class="s-item"><span class="s-lbl">Strategy</span><strong>3-Leg BANKNIFTY with Hedge</strong></span>
+      <span class="s-item"><span class="s-lbl">Strategy</span><strong>{strategy_label}</strong></span>
       <span class="s-item"><span class="s-lbl">Total Days</span><strong>{total_days}</strong></span>
-      <span class="s-item"><span class="s-lbl">Winning Days</span><strong style="color:var(--green);">{wins}</strong></span>
-      <span class="s-item"><span class="s-lbl">Losing Days</span><strong style="color:var(--red);">{losses}</strong></span>
+      <span class="s-item"><span class="s-lbl">Profit Days</span><strong style="color:var(--green);">{wins}</strong></span>
+      <span class="s-item"><span class="s-lbl">Loss Days</span><strong style="color:var(--red);">{losses}</strong></span>
+      <span class="s-item"><span class="s-lbl">Breakeven Days</span><strong>{breakeven_days}</strong></span>
       <span class="s-item"><span class="s-lbl">Hedge Days</span><strong>{pe_hedge_days}</strong></span>
+      <span class="s-item"><span class="s-lbl">Hedge Saved Days</span><strong style="color:var(--green);">{hedge_saved_days}</strong></span>
+      <span class="s-item"><span class="s-lbl">Hedge Saved Profit</span><strong class="{hedge_saved_profit_class}">{_money(hedge_saved_profit) if hedge_saved_days else '—'}</strong></span>
       <span class="s-item"><span class="s-lbl">Win Rate</span><strong>{win_rate:.1f}%</strong></span>
+      {inst_items}
       <span class="s-item"><span class="s-lbl">Total Trade P&amp;L</span><strong class="{total_trade_pnl_class}">{total_trade_pnl_formatted}</strong></span>
       <span class="s-item"><span class="s-lbl">Total Hedge P&amp;L</span><strong class="{total_hedge_pnl_class}">{total_hedge_pnl_formatted}</strong></span>
       <span class="s-item"><span class="s-lbl">Total Cumulative P&amp;L</span><strong class="{total_pnl_class}" style="font-size:16px;">{total_pnl_formatted}</strong></span>
       <span class="s-item"><span class="s-lbl">Source File</span><strong>{fn}</strong></span>
     </div>"""
+
+    leg_note = "" if has_leg_pnl else """
+    <p style="margin:8px 2px 0; font-size:12px; color:var(--text-muted);">
+      Per-leg P&amp;L is not available in this CSV (older export). Re-run the backtest to populate
+      ATM / Spread 1 / Spread 2 P&amp;L; strikes and entry prices are still shown.
+    </p>"""
 
     daily_table_html = f"""
     <div class="table-wrap">
@@ -1158,11 +1776,12 @@ def build_3leg_summary_content() -> tuple:
         <thead>
           <tr>
             <th>Date</th>
-            <th>Leg</th>
-            <th>Total P&amp;L</th>
-            <th>Trade P&amp;L</th>
-            <th>Hedge P&amp;L</th>
-            <th>Hedge</th>
+            <th style="text-align:left;">Leg</th>
+            <th>Start Time</th>
+            <th>Start Price</th>
+            <th>End Time</th>
+            <th>End Price</th>
+            <th>P&amp;L</th>
           </tr>
         </thead>
         <tbody>
@@ -1170,25 +1789,17 @@ def build_3leg_summary_content() -> tuple:
         </tbody>
         <tfoot>
           <tr class="tfoot-total">
-            <td colspan="2" style="text-align:right; font-weight:700; font-size:13px; padding:12px 14px; background:var(--surface2);">
-              TOTAL ({total_days} days):
+            <td colspan="6" style="text-align:right; font-weight:700; font-size:13px; padding:12px 14px; background:var(--surface2);">
+              SUM OF ALL DAY P&amp;L ({total_days} days):
             </td>
             <td class="mono pnl-cell {total_pnl_class}" style="font-size:15px; font-weight:700; padding:12px 14px; background:var(--surface2);">
               {total_pnl_formatted}
             </td>
-            <td class="mono pnl-cell {total_trade_pnl_class}" style="font-size:15px; font-weight:700; padding:12px 14px; background:var(--surface2);">
-              {total_trade_pnl_formatted}
-            </td>
-            <td class="mono pnl-cell {total_hedge_pnl_class}" style="font-size:15px; font-weight:700; padding:12px 14px; background:var(--surface2);">
-              {total_hedge_pnl_formatted}
-            </td>
-            <td style="padding:12px 14px; background:var(--surface2); text-align:center;">
-              {pe_hedge_days}/{total_days}
-            </td>
           </tr>
         </tfoot>
       </table>
-    </div>"""
+    </div>
+    {leg_note}"""
 
     monthly_table_html = f"""
     <div class="table-wrap" style="margin-top:20px;">
@@ -1197,9 +1808,10 @@ def build_3leg_summary_content() -> tuple:
           <tr>
             <th>Month</th>
             <th>Days</th>
-            <th>Total P&amp;L</th>
             <th>Trade P&amp;L</th>
             <th>Hedge P&amp;L</th>
+            <th>Total P&amp;L</th>
+            <th>Hedge Saved Days</th>
             <th>Wins</th>
             <th>Losses</th>
           </tr>
@@ -1211,6 +1823,151 @@ def build_3leg_summary_content() -> tuple:
     </div>"""
 
     return summary + daily_table_html + monthly_table_html, total_days, total_pnl
+
+
+def read_sn_combination_backtest() -> tuple:
+    """Read SN Combination 3-leg backtest CSV data (NIFTY/SENSEX nearest expiry).
+
+    Prefers SN_COMBINATION-labeled runs; falls back to the latest file
+    from either naming scheme (backtest_3leg_sn_* / backtest_sn_combination_*).
+    """
+    # Priority: new naming scheme first, SN_COMBINATION label preferred
+    # within each scheme; legacy backtest_sn_combination_* files are
+    # fallback only (they may hold the old stub-schema output).
+    # Exclude standalone single-instrument runs (backtest_3leg_sn_NIFTY_*,
+    # backtest_3leg_sn_SENSEX_*) — those have their own viewer tabs.
+    sn_all = [
+        p for p in DATA_DIR.glob("backtest_3leg_sn_*.csv")
+        if not any(
+            p.name.startswith(f"backtest_3leg_sn_{inst}_")
+            for inst in ("NIFTY", "SENSEX")
+        )
+    ]
+    candidate_groups = [
+        sorted(DATA_DIR.glob("backtest_3leg_sn_*SN_COMBINATION*.csv")),
+        sorted(sn_all),
+        sorted(DATA_DIR.glob("backtest_sn_combination_*SN_COMBINATION*.csv")),
+        sorted(
+            p for p in DATA_DIR.glob("backtest_sn_combination_*.csv")
+            if not any(
+                p.name.startswith(f"backtest_sn_combination_{inst}_")
+                for inst in ("NIFTY", "SENSEX")
+            )
+        ),
+    ]
+    candidates = next((g for g in candidate_groups if g), [])
+    if not candidates:
+        return [], None
+
+    csv_file = candidates[-1]
+    records = []
+
+    with open(csv_file, mode="r", encoding="utf-8") as f:
+        reader = csv.DictReader(f)
+        for row in reader:
+            records.append(_normalize_3leg_record(row))
+
+    return records, csv_file.name
+
+
+def build_sn_combination_summary_content() -> tuple:
+    """Build SN Combination (NIFTY/SENSEX nearest expiry) 3-leg summary.
+
+    Reuses the same leg-by-leg renderer as the BANKNIFTY tab; the SN
+    backtest CSV shares the same schema, with an extra per-day
+    ``instrument`` column shown as a badge.
+    """
+    records, fn = read_sn_combination_backtest()
+
+    if not records:
+        empty_html = f"""
+        <div class="summary-bar">
+          <span class="s-item"><span class="s-lbl">Status</span><strong>No SN Combination Backtest Data Found</strong></span>
+          <span class="s-item"><span class="s-lbl">Total Days</span><strong>0</strong></span>
+          <span class="s-item"><span class="s-lbl">Total Net P&amp;L</span><strong>Rs. 0.00</strong></span>
+        </div>
+        <p class="no-data">No SN combination backtest records found in {fn or 'data directory'}. Run <code>backtest/backtest_3leg_sn.py --combination true</code> to generate data.</p>
+        """
+        return empty_html, 0, 0.0
+
+    return build_3leg_summary_content(
+        records=records,
+        fn=fn,
+        strategy_label="3-Leg SN Combination (NIFTY/SENSEX)",
+        show_instrument=True,
+    )
+
+
+def read_sn_instrument_backtest(instrument: str) -> tuple:
+    """Read a single-instrument SN 3-leg backtest CSV.
+
+    Single-instrument runs of backtest_3leg_sn.py write
+    ``backtest_3leg_sn_<INSTRUMENT>_*.csv`` (e.g. _NIFTY_, _SENSEX_).
+    """
+    candidates = sorted(
+        list(DATA_DIR.glob(f"backtest_3leg_sn_{instrument}_*.csv"))
+        + list(DATA_DIR.glob(f"backtest_sn_combination_{instrument}_*.csv"))
+    )
+    if not candidates:
+        return [], None
+
+    csv_file = candidates[-1]
+    records = []
+    with open(csv_file, mode="r", encoding="utf-8") as f:
+        for row in csv.DictReader(f):
+            records.append(_normalize_3leg_record(row))
+    return records, csv_file.name
+
+
+def build_sn_instrument_summary_content(instrument: str) -> tuple:
+    """Build the single-instrument SN 3-leg summary (NIFTY-only / SENSEX-only)."""
+    records, fn = read_sn_instrument_backtest(instrument)
+
+    if not records:
+        empty_html = f"""
+        <div class="summary-bar">
+          <span class="s-item"><span class="s-lbl">Status</span><strong>No {instrument} Backtest Data Found</strong></span>
+          <span class="s-item"><span class="s-lbl">Total Days</span><strong>0</strong></span>
+          <span class="s-item"><span class="s-lbl">Total Net P&amp;L</span><strong>Rs. 0.00</strong></span>
+        </div>
+        <p class="no-data">No {instrument} backtest records found in {fn or 'data directory'}. Run <code>backtest/backtest_3leg_sn.py --instrument {instrument}</code> to generate data.</p>
+        """
+        return empty_html, 0, 0.0
+
+    return build_3leg_summary_content(
+        records=records,
+        fn=fn,
+        strategy_label=f"3-Leg SN — {instrument}",
+        show_instrument=False,
+    )
+
+
+def build_3leg_tabs_html(tabs: list) -> str:
+    """Tab switcher for the 3-leg summary modal.
+
+    ``tabs`` is a list of (key, title_html, content_html, count, is_default).
+    """
+    buttons = []
+    panes = []
+    for key, title, html, count, is_default in tabs:
+        active = " active" if is_default else ""
+        selected = "true" if is_default else "false"
+        buttons.append(
+            f'<button type="button" class="instr-switch-btn{active}" data-instr="{key}" '
+            f'role="tab" aria-selected="{selected}" onclick="switchInstrView(this, \'{key}\')">'
+            f'{title} <span class="instr-switch-pill">{count}</span></button>'
+        )
+        pane_style = "" if is_default else ' style="display:none;"'
+        panes.append(
+            f'<div class="instr-switch-pane" data-instr-pane="{key}"{pane_style}>{html}</div>'
+        )
+    return f"""
+    <div class="instr-switch-wrap">
+      <div class="instr-switch-tabs" role="tablist" aria-label="3-Leg instrument">
+        {''.join(buttons)}
+      </div>
+      {''.join(panes)}
+    </div>"""
 
 
 def compute_daily_pnl_metrics(records: list) -> dict:
@@ -1357,13 +2114,76 @@ def build_daybreakout_summary_content(instrument: str = "NIFTY") -> tuple:
         """
         return empty_html, 0, 0.0
 
+    records.sort(key=lambda t: (t.get("date", ""), t.get("entry_time", "")))
+
     total_trades = len(records)
     total_pnl = sum(r["pnl"] for r in records)
     wins = sum(1 for r in records if r["pnl"] > 0)
     losses = sum(1 for r in records if r["pnl"] < 0)
+    win_rate = (wins / total_trades * 100) if total_trades > 0 else 0.0
+    gross_profit = sum(r["pnl"] for r in records if r["pnl"] > 0)
+    gross_loss = sum(abs(r["pnl"]) for r in records if r["pnl"] < 0)
+    profit_factor = (gross_profit / gross_loss) if gross_loss > 0 else (99.0 if gross_profit > 0 else 0.0)
+    avg_pnl = (total_pnl / total_trades) if total_trades > 0 else 0.0
+
+    winning_pnls = [r["pnl"] for r in records if r["pnl"] > 0]
+    losing_pnls = [r["pnl"] for r in records if r["pnl"] < 0]
+    avg_win = (sum(winning_pnls) / len(winning_pnls)) if winning_pnls else 0.0
+    avg_loss = (sum(losing_pnls) / len(losing_pnls)) if losing_pnls else 0.0
+    max_profit = max([r["pnl"] for r in records], default=0.0)
+    max_loss = min([r["pnl"] for r in records], default=0.0)
+
+    # Compute daily P&L and metrics
+    daily_pnl = collections.defaultdict(float)
+    daily_trades = collections.defaultdict(int)
+    for r in records:
+        d = str(r.get("date", "")).strip()
+        if d:
+            daily_pnl[d] += r.get("pnl", 0.0)
+            daily_trades[d] += 1
+
+    daily_metrics = compute_daily_pnl_metrics(records)
+    total_days = daily_metrics["total_days"]
+    net_profit_days = daily_metrics["net_profit_days"]
+    net_loss_days = daily_metrics["net_loss_days"]
+    daily_avg_pnl = (total_pnl / total_days) if total_days > 0 else 0.0
+
+    total_pnl_class = "pnl-positive" if total_pnl >= 0 else "pnl-negative"
+    total_pnl_formatted = f"+Rs. {total_pnl:,.2f}" if total_pnl >= 0 else f"-Rs. {abs(total_pnl):,.2f}"
+    avg_win_formatted = f"+Rs. {avg_win:,.2f}" if avg_win >= 0 else f"-Rs. {abs(avg_win):,.2f}"
+    avg_loss_formatted = f"-Rs. {abs(avg_loss):,.2f}"
+    max_profit_formatted = f"+Rs. {max_profit:,.2f}" if max_profit >= 0 else f"-Rs. {abs(max_profit):,.2f}"
+    max_loss_formatted = f"-Rs. {abs(max_loss):,.2f}"
+    daily_avg_formatted = f"+Rs. {daily_avg_pnl:,.2f}" if daily_avg_pnl >= 0 else f"-Rs. {abs(daily_avg_pnl):,.2f}"
+
+    before_pnl_colspan = 11 if instrument.upper() == "COMBINATION" else 10
 
     table_rows_html = ""
+    table_day = None
+    cum_daybreakout_pnl = 0.0
+
+    def append_day_total(day):
+        nonlocal cum_daybreakout_pnl
+        day_pnl_val = daily_pnl.get(day, 0.0)
+        cum_daybreakout_pnl += day_pnl_val
+        day_class = "pnl-positive" if day_pnl_val >= 0 else "pnl-negative"
+        day_amount = f"+Rs. {day_pnl_val:,.2f}" if day_pnl_val >= 0 else f"-Rs. {abs(day_pnl_val):,.2f}"
+        cum_class = "pnl-positive" if cum_daybreakout_pnl >= 0 else "pnl-negative"
+        cum_amount = f"+Rs. {cum_daybreakout_pnl:,.2f}" if cum_daybreakout_pnl >= 0 else f"-Rs. {abs(cum_daybreakout_pnl):,.2f}"
+        return f"""
+        <tr class="tfoot-total">
+          <td colspan="{before_pnl_colspan}" style="text-align:right; font-weight:700; background:var(--surface2);">DAY TOTAL — {day} <span style="font-weight:500; font-size:11px; color:var(--text-muted); margin-left:8px;">(Cum: <span class="{cum_class}" style="font-weight:700;">{cum_amount}</span>)</span></td>
+          <td class="mono pnl-cell {day_class}" style="font-weight:700; background:var(--surface2);">{day_amount}</td>
+          <td style="background:var(--surface2);"></td>
+          <td colspan="2" style="background:var(--surface2);"></td>
+        </tr>"""
+
     for r in records:
+        record_day = str(r.get("date", "")).strip()
+        if table_day is not None and record_day != table_day:
+            table_rows_html += append_day_total(table_day)
+        table_day = record_day
+
         pnl_val = r["pnl"]
         pnl_class = "pnl-positive" if pnl_val >= 0 else "pnl-negative"
         pnl_badge = f"+Rs. {pnl_val:,.2f}" if pnl_val >= 0 else f"-Rs. {abs(pnl_val):,.2f}"
@@ -1423,6 +2243,9 @@ def build_daybreakout_summary_content(instrument: str = "NIFTY") -> tuple:
           <td class="mono premium-cell">{exit_premium_display}</td>
         </tr>"""
 
+    if table_day is not None:
+        table_rows_html += append_day_total(table_day)
+
     total_pnl_class = "pnl-positive" if total_pnl >= 0 else "pnl-negative"
     total_pnl_formatted = f"+Rs. {total_pnl:,.2f}" if total_pnl >= 0 else f"-Rs. {abs(total_pnl):,.2f}"
 
@@ -1480,65 +2303,251 @@ def build_daybreakout_summary_content(instrument: str = "NIFTY") -> tuple:
     return summary + table_html, total_trades, total_pnl
 
 
+def build_pattern_summary_content(instrument: str = "BANKNIFTY") -> tuple:
+    """Pattern strategy summary — single ATM option leg on 5m candle patterns."""
+    records, fn = read_pattern_backtest(instrument)
+    label = instrument.upper()
+
+    if not records:
+        empty_html = f"""
+        <div class="summary-bar">
+          <span class="s-item"><span class="s-lbl">Status</span><strong>No {label} Pattern Data Found</strong></span>
+          <span class="s-item"><span class="s-lbl">Total Trades</span><strong>0</strong></span>
+          <span class="s-item"><span class="s-lbl">Total Net P&amp;L</span><strong>Rs. 0.00</strong></span>
+        </div>
+        <p class="no-data">No pattern backtest records found in {fn or 'data directory'}. Run <code>backtest/backtest_pattern.py --instrument {label}</code> to generate data.</p>
+        """
+        return empty_html, 0, 0.0
+
+    records.sort(key=lambda t: (t.get("date", ""), t.get("entry_time", "")))
+
+    total_trades = len(records)
+    total_pnl = sum(r["pnl"] for r in records)
+    wins = sum(1 for r in records if r["pnl"] > 0)
+    losses = total_trades - wins
+    win_rate = (wins / total_trades * 100) if total_trades > 0 else 0.0
+
+    daily_metrics = compute_daily_pnl_metrics(records)
+    daily_pnl = collections.defaultdict(float)
+    for r in records:
+        d = str(r.get("date", "")).strip()
+        if d:
+            daily_pnl[d] += r.get("pnl", 0.0)
+
+    total_pnl_class = "pnl-positive" if total_pnl >= 0 else "pnl-negative"
+    total_pnl_formatted = f"+Rs. {total_pnl:,.2f}" if total_pnl >= 0 else f"-Rs. {abs(total_pnl):,.2f}"
+
+    table_rows_html = ""
+    table_day = None
+    cum_pnl = 0.0
+
+    def append_day_total(day):
+        nonlocal cum_pnl
+        day_pnl_val = daily_pnl.get(day, 0.0)
+        cum_pnl += day_pnl_val
+        day_class = "pnl-positive" if day_pnl_val >= 0 else "pnl-negative"
+        day_amount = f"+Rs. {day_pnl_val:,.2f}" if day_pnl_val >= 0 else f"-Rs. {abs(day_pnl_val):,.2f}"
+        cum_class = "pnl-positive" if cum_pnl >= 0 else "pnl-negative"
+        cum_amount = f"+Rs. {cum_pnl:,.2f}" if cum_pnl >= 0 else f"-Rs. {abs(cum_pnl):,.2f}"
+        return f"""
+        <tr class="tfoot-total">
+          <td colspan="8" style="text-align:right; font-weight:700; background:var(--surface2);">DAY TOTAL — {day} <span style="font-weight:500; font-size:11px; color:var(--text-muted); margin-left:8px;">(Cum: <span class="{cum_class}" style="font-weight:700;">{cum_amount}</span>)</span></td>
+          <td class="mono pnl-cell {day_class}" style="font-weight:700; background:var(--surface2);">{day_amount}</td>
+          <td style="background:var(--surface2);"></td>
+        </tr>"""
+
+    for r in records:
+        record_day = str(r.get("date", "")).strip()
+        if table_day is not None and record_day != table_day:
+            table_rows_html += append_day_total(table_day)
+        table_day = record_day
+
+        pnl_val = r["pnl"]
+        pnl_class = "pnl-positive" if pnl_val >= 0 else "pnl-negative"
+        pnl_badge = f"+Rs. {pnl_val:,.2f}" if pnl_val >= 0 else f"-Rs. {abs(pnl_val):,.2f}"
+
+        side = r.get("side", "")
+        tag_class = "tag-buy" if side == "CE" else "tag-sell"
+        exit_rsn = r.get("exit_reason", "")
+        reason_badge_class = (
+            "badge-success" if "PROFIT" in exit_rsn.upper()
+            else ("badge-danger" if "LOSS" in exit_rsn.upper() else "badge-neutral")
+        )
+        reason_label = exit_rsn.replace("EXIT_", "").replace("_", " ").title()
+
+        table_rows_html += f"""
+        <tr>
+          <td class="mono">{r.get('date', '')}</td>
+          <td><span class="{tag_class}">{side} {r.get('opt_type', '')}</span></td>
+          <td class="mono">{r.get('pattern', '')}</td>
+          <td class="mono">{r.get('entry_time', '')} @ {r.get('spot_entry', '')}</td>
+          <td class="mono">{r.get('strike', '')} {r.get('opt_type', '')}</td>
+          <td class="mono">{r.get('exit_time', '')} @ {r.get('spot_exit', '')}</td>
+          <td class="reason-cell" title="{r.get('c1', '')} | {r.get('c2', '')}">{r.get('c2', '')}</td>
+          <td><span class="status-badge {reason_badge_class}">{reason_label}</span></td>
+          <td class="mono pnl-cell {pnl_class}" style="white-space:nowrap;"><strong>{pnl_badge}</strong></td>
+          <td class="mono">Rs.{r.get('entry_premium', '—')} → Rs.{r.get('exit_premium', '—')}</td>
+        </tr>"""
+
+    if table_day is not None:
+        table_rows_html += append_day_total(table_day)
+
+    summary = f"""
+    <div class="summary-bar">
+      <span class="s-item"><span class="s-lbl">Instrument</span><strong>{label} Pattern (5m)</strong></span>
+      <span class="s-item"><span class="s-lbl">Total Trades</span><strong>{total_trades}</strong></span>
+      <span class="s-item"><span class="s-lbl">Win Rate</span><strong style="color:var(--green);">{win_rate:.1f}%</strong></span>
+      <span class="s-item"><span class="s-lbl">Total P&amp;L</span><strong class="{total_pnl_class}" style="font-size:16px;">{total_pnl_formatted}</strong></span>
+      <span class="s-item"><span class="s-lbl">Source File</span><strong>{fn}</strong></span>
+    </div>"""
+
+    table_html = f"""
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>Date</th>
+            <th>Side</th>
+            <th>Pattern</th>
+            <th>Entry</th>
+            <th>Strike</th>
+            <th>Exit</th>
+            <th class="reason-col">Signal Candles</th>
+            <th>Exit Reason</th>
+            <th>P&amp;L</th>
+            <th>Premium (in → out)</th>
+          </tr>
+        </thead>
+        <tbody>
+          {table_rows_html}
+        </tbody>
+        <tfoot>
+          <tr class="tfoot-total">
+            <td colspan="8" style="text-align:right; font-weight:700; font-size:13px; padding:12px 14px; background:var(--surface2);">
+              TOTAL P&amp;L ({total_trades} trades):
+            </td>
+            <td class="mono pnl-cell {total_pnl_class}" style="font-size:15px; font-weight:700; padding:12px 14px; background:var(--surface2);">
+              {total_pnl_formatted}
+            </td>
+            <td style="background:var(--surface2);"></td>
+          </tr>
+        </tfoot>
+      </table>
+    </div>
+    {render_daily_metrics_cards(daily_metrics)}
+    """
+    return summary + table_html, total_trades, total_pnl
+
+
+def _newest_pnl_file(pattern: str):
+    """Return the most recent CSV matching ``pattern``.
+
+    Unscaled files are preferred so a position-size variant is not counted
+    instead of the base run. When only scaled files exist (for example every
+    run used ``_x0.5``), the newest scaled file is used instead.
+    """
+    options = list(DATA_DIR.glob(pattern))
+    unscaled = [p for p in options if "_x" not in p.stem.lower()]
+    options = unscaled or options
+    options.sort(key=lambda path: path.stat().st_mtime, reverse=True)
+    return options[0] if options else None
+
+
+def _accumulate_pnl(totals: dict, path, instrument_filter=None, mode_filter=None) -> bool:
+    """Add P&L rows from ``path`` into ``totals`` keyed by mode.
+
+    ``instrument_filter`` keeps only rows for that instrument; this is used to
+    derive NIFTY/SENSEX from the merged COMBINATION backtests. Returns ``True``
+    when at least one matching row was read.
+    """
+    if path is None:
+        return False
+    loaded = False
+    try:
+        with path.open(newline="", encoding="utf-8-sig") as stream:
+            for row in csv.DictReader(stream):
+                if instrument_filter is not None:
+                    row_instrument = str(row.get("instrument", "")).strip().upper()
+                    if row_instrument != instrument_filter:
+                        continue
+                mode = str(row.get("mode", "")).strip().upper()
+                if mode_filter is not None and mode not in mode_filter:
+                    continue
+                if mode not in totals:
+                    continue
+                try:
+                    pnl = float(row.get("pnl", 0) or 0)
+                except (TypeError, ValueError):
+                    continue
+                loaded = True
+                totals[mode]["pnl"] += pnl
+                totals[mode]["trades"] += 1
+                trade_date = str(row.get("date", "")).strip()
+                if trade_date:
+                    daily = totals[mode]["daily"]
+                    daily[trade_date] = daily.get(trade_date, 0.0) + pnl
+    except (OSError, csv.Error):
+        return False
+    return loaded
+
+
 def build_strategy_pnl_data() -> dict:
-    """Aggregate net P&L by instrument and direction from default backtests.
+    """Build the two datasets rendered by the Strategy P&L Graph.
+
+    ``dual``    — one cumulative line per instrument (NIFTY, SENSEX,
+                  COMBINATION) combining REVERSE and NO-REVERSE trades from
+                  the merged ``*_dual`` backtests.
+    ``nondual`` — REVERSE and NO-REVERSE kept separate for each instrument
+                  (six lines) from the standalone ``*_reverse`` and
+                  ``*_no-reverse`` backtests.
 
     Position-size variants (for example ``_x0.3``) are skipped to prevent
     counting the same historical trades multiple times.
     """
-    result = {}
-    for instrument in ("NIFTY", "SENSEX", "COMBINATION"):
-        candidates = [
-            path for path in DATA_DIR.glob(f"backtest_daybreakout_15m_{instrument}_*_dual.csv")
-            if "_x" not in path.stem.lower()
-        ]
-        candidates.sort(key=lambda path: path.stat().st_mtime, reverse=True)
-        totals = {
-            "REVERSE": {"pnl": 0.0, "trades": 0, "daily": {}},
-            "NO-REVERSE": {"pnl": 0.0, "trades": 0, "daily": {}},
+    instruments = ("NIFTY", "SENSEX", "COMBINATION")
+    modes = ("REVERSE", "NO-REVERSE")
+    combo_dual = _newest_pnl_file("backtest_daybreakout_15m_COMBINATION_*_dual.csv")
+
+    result = {"dual": {}, "nondual": {}}
+
+    # Dual view: merged files hold both modes, so combine them into a single
+    # line per instrument. NIFTY/SENSEX without their own dual file are derived
+    # from the COMBINATION dual file by filtering on the instrument column.
+    for instrument in instruments:
+        totals = {mode: {"pnl": 0.0, "trades": 0, "daily": {}} for mode in modes}
+        path = _newest_pnl_file(f"backtest_daybreakout_15m_{instrument}_*_dual.csv")
+        instrument_filter = None
+        if path is None and instrument != "COMBINATION":
+            path, instrument_filter = combo_dual, instrument
+        loaded = _accumulate_pnl(totals, path, instrument_filter=instrument_filter)
+        combined = {"pnl": 0.0, "trades": 0, "daily": {}}
+        for mode in modes:
+            combined["pnl"] += totals[mode]["pnl"]
+            combined["trades"] += totals[mode]["trades"]
+            for trade_date, value in totals[mode]["daily"].items():
+                combined["daily"][trade_date] = combined["daily"].get(trade_date, 0.0) + value
+        result["dual"][instrument] = {
+            "source": path.name if (loaded and path is not None) else None,
+            **combined,
         }
 
-        def add_file(path):
-            try:
-                with path.open(newline="", encoding="utf-8-sig") as stream:
-                    for row in csv.DictReader(stream):
-                        mode = str(row.get("mode", "")).strip().upper()
-                        if mode not in totals:
-                            continue
-                        try:
-                            pnl = float(row.get("pnl", 0) or 0)
-                        except (TypeError, ValueError):
-                            continue
-                        totals[mode]["pnl"] += pnl
-                        totals[mode]["trades"] += 1
-                        trade_date = str(row.get("date", "")).strip()
-                        if trade_date:
-                            daily = totals[mode]["daily"]
-                            daily[trade_date] = daily.get(trade_date, 0.0) + pnl
-            except (OSError, csv.Error):
-                return False
-            return True
+    # Non-dual view: each mode comes from its own backtest file. When an
+    # instrument has no dedicated file, derive it from the COMBINATION file.
+    for instrument in instruments:
+        entry = {"source": [], "modes": {}}
+        for mode, suffix in (("REVERSE", "reverse"), ("NO-REVERSE", "no-reverse")):
+            totals = {mode: {"pnl": 0.0, "trades": 0, "daily": {}}}
+            path = _newest_pnl_file(f"backtest_daybreakout_15m_{instrument}_*_{suffix}.csv")
+            instrument_filter = None
+            if path is None and instrument != "COMBINATION":
+                path = _newest_pnl_file(f"backtest_daybreakout_15m_COMBINATION_*_{suffix}.csv")
+                instrument_filter = instrument
+            loaded = _accumulate_pnl(totals, path, instrument_filter=instrument_filter)
+            entry["modes"][mode] = totals[mode]
+            if loaded and path is not None:
+                entry["source"].append(path.name)
+        result["nondual"][instrument] = entry
 
-        source = None
-        if candidates:
-            chosen = candidates[0]
-            source = chosen.name if add_file(chosen) else None
-        else:
-            # Use separately exported mode files if a merged dual file is absent.
-            mode_files = []
-            for mode_suffix in ("reverse", "no-reverse"):
-                options = [p for p in DATA_DIR.glob(f"backtest_daybreakout_15m_{instrument}_*_{mode_suffix}.csv") if "_x" not in p.stem.lower()]
-                options.sort(key=lambda path: path.stat().st_mtime, reverse=True)
-                if options and add_file(options[0]):
-                    mode_files.append(options[0].name)
-            if not mode_files:
-                # A conventional instrument file may contain only REVERSE results.
-                options = [p for p in DATA_DIR.glob(f"backtest_daybreakout_15m_{instrument}_*.csv") if not any(tag in p.stem.lower() for tag in ("_dual", "_reverse", "_no-reverse", "_x", "comparison"))]
-                options.sort(key=lambda path: path.stat().st_mtime, reverse=True)
-                if options and add_file(options[0]):
-                    mode_files.append(options[0].name)
-            source = ", ".join(mode_files) if mode_files else None
-        result[instrument] = {"source": source, **totals}
     return result
 
 
@@ -1578,6 +2587,17 @@ def read_dual_backtest_summary(instrument: str = "COMBINATION") -> tuple:
                         row["structure"] = "NAKED" if "_naked" in csv_file.name else "SPREAD"
                     records.append(row)
             break
+
+    # NIFTY/SENSEX may not have a dedicated dual log. Derive their view from
+    # the combined dual log so each instrument still gets its own table.
+    if not records and instr in ("NIFTY", "SENSEX"):
+        combo_records, combo_file = read_dual_backtest_summary("COMBINATION")
+        records = [
+            row for row in combo_records
+            if str(row.get("instrument", "")).strip().upper() == instr
+        ]
+        found_file = combo_file
+
     return records, found_file
 
 
@@ -1704,14 +2724,19 @@ def build_dual_backtest_summary_content(instrument: str = "COMBINATION") -> tupl
 
     table_rows_html = ""
     table_day = None
+    cum_dual_pnl = 0.0
 
     def append_day_total(day):
+        nonlocal cum_dual_pnl
         day_pnl = daily_pnl.get(day, 0.0)
+        cum_dual_pnl += day_pnl
         day_class = "pnl-positive" if day_pnl >= 0 else "pnl-negative"
         day_amount = f"+Rs. {day_pnl:,.2f}" if day_pnl >= 0 else f"-Rs. {abs(day_pnl):,.2f}"
+        cum_class = "pnl-positive" if cum_dual_pnl >= 0 else "pnl-negative"
+        cum_amount = f"+Rs. {cum_dual_pnl:,.2f}" if cum_dual_pnl >= 0 else f"-Rs. {abs(cum_dual_pnl):,.2f}"
         return f"""
         <tr class="tfoot-total">
-          <td colspan="12" style="text-align:right; font-weight:700; background:var(--surface2);">DAY TOTAL — {day}</td>
+          <td colspan="12" style="text-align:right; font-weight:700; background:var(--surface2);">DAY TOTAL — {day} <span style="font-weight:500; font-size:11px; color:var(--text-muted); margin-left:8px;">(Cum: <span class="{cum_class}" style="font-weight:700;">{cum_amount}</span>)</span></td>
           <td class="mono pnl-cell {day_class}" style="font-weight:700; background:var(--surface2);">{day_amount}</td>
           <td style="background:var(--surface2);"></td>
           <td colspan="2" style="background:var(--surface2);"></td>
@@ -1973,6 +2998,41 @@ def build_dual_backtest_summary_content(instrument: str = "COMBINATION") -> tupl
     return summary + table_html, total_trades, total_pnl
 
 
+def build_instrument_switch_html(contents: dict, label: str,
+                                 default_instrument: str = "COMBINATION") -> str:
+    """Render COMBINATION / NIFTY / SENSEX as switchable sub-tabs.
+
+    ``contents`` maps each instrument to a ``(html, count)`` tuple.
+    """
+    titles = {
+        "COMBINATION": "&#127919; Combination",
+        "NIFTY": "&#128202; NIFTY",
+        "SENSEX": "&#128202; SENSEX",
+    }
+    buttons = []
+    panes = []
+    for instrument in ("COMBINATION", "NIFTY", "SENSEX"):
+        html, count = contents[instrument]
+        is_default = instrument == default_instrument
+        active = " active" if is_default else ""
+        selected = "true" if is_default else "false"
+        buttons.append(
+            f'<button type="button" class="instr-switch-btn{active}" data-instr="{instrument}" '
+            f'role="tab" aria-selected="{selected}" onclick="switchInstrView(this, \'{instrument}\')">'
+            f'{titles[instrument]} <span class="instr-switch-pill">{count}</span></button>'
+        )
+        pane_style = "" if is_default else ' style="display:none;"'
+        panes.append(
+            f'<div class="instr-switch-pane" data-instr-pane="{instrument}"{pane_style}>{html}</div>'
+        )
+    return f"""
+    <div class="instr-switch-wrap">
+      <div class="instr-switch-tabs" role="tablist" aria-label="{label}">
+        {''.join(buttons)}
+      </div>
+      {''.join(panes)}
+    </div>"""
+
 
 def build_page(selected_date: str = None, selected_slot: str = SLOT_ALL,
                selected_instrument: str = INSTR_BN) -> str:
@@ -2104,7 +3164,16 @@ def build_page(selected_date: str = None, selected_slot: str = SLOT_ALL,
     </div>"""
 
     # ── 5. Dual Backtest Tab (Both Trades at a Time) ──
-    dual_backtest_html, dual_backtest_count, _ = build_dual_backtest_summary_content("COMBINATION")
+    comb_dual_html,    dual_backtest_count, _ = build_dual_backtest_summary_content("COMBINATION")
+    nifty_dual_html,   nifty_dual_count,    _ = build_dual_backtest_summary_content("NIFTY")
+    sensex_dual_html,  sensex_dual_count,   _ = build_dual_backtest_summary_content("SENSEX")
+
+    dual_backtest_html = build_instrument_switch_html({
+        "COMBINATION": (comb_dual_html, dual_backtest_count),
+        "NIFTY": (nifty_dual_html, nifty_dual_count),
+        "SENSEX": (sensex_dual_html, sensex_dual_count),
+    }, "Dual backtest instrument")
+
     strategy_pnl_json = json.dumps(build_strategy_pnl_data(), ensure_ascii=False).replace("</", "<\\/")
     all_tabs_btn += f"""
     <button class="tab-btn" data-target="dual-backtest-tab" onclick="switchTab(this)">
@@ -2125,8 +3194,35 @@ def build_page(selected_date: str = None, selected_slot: str = SLOT_ALL,
     sx_daybreakout_html, sx_daybreakout_count, _ = build_daybreakout_summary_content("SENSEX")
     comb_daybreakout_html, comb_daybreakout_count, _ = build_daybreakout_summary_content("COMBINATION")
 
-    # 3-Leg strategy summary
-    threeleg_html, threeleg_count, _ = build_3leg_summary_content()
+    daybreakout_html = build_instrument_switch_html({
+        "COMBINATION": (comb_daybreakout_html, comb_daybreakout_count),
+        "NIFTY": (bn_daybreakout_html, bn_daybreakout_count),
+        "SENSEX": (sx_daybreakout_html, sx_daybreakout_count),
+    }, "Day-Breakout instrument")
+
+    # 3-Leg strategy summary (Bank Nifty + SN Combination tabs)
+    bn3leg_html, bn3leg_count, _ = build_3leg_summary_content()
+    sn3leg_html, sn3leg_count, _ = build_sn_combination_summary_content()
+    nifty3leg_html, nifty3leg_count, _ = build_sn_instrument_summary_content("NIFTY")
+    sensex3leg_html, sensex3leg_count, _ = build_sn_instrument_summary_content("SENSEX")
+    threeleg_html = build_3leg_tabs_html([
+        ("BANKNIFTY", "&#127974; Bank Nifty", bn3leg_html, bn3leg_count, True),
+        ("COMBINATION", "&#127919; Combination (SN)", sn3leg_html, sn3leg_count, False),
+        ("NIFTY", "&#9201; NIFTY", nifty3leg_html, nifty3leg_count, False),
+        ("SENSEX", "&#9201; SENSEX", sensex3leg_html, sensex3leg_count, False),
+    ])
+    threeleg_count = bn3leg_count + sn3leg_count + nifty3leg_count + sensex3leg_count
+
+    # Pattern strategy summary (BANKNIFTY / NIFTY / SENSEX tabs)
+    pattern_bn_html,   pattern_bn_count,   _ = build_pattern_summary_content("BANKNIFTY")
+    pattern_nifty_html, pattern_nifty_count, _ = build_pattern_summary_content("NIFTY")
+    pattern_sx_html,   pattern_sx_count,   _ = build_pattern_summary_content("SENSEX")
+    pattern_html = build_3leg_tabs_html([
+        ("BANKNIFTY", "&#127974; Bank Nifty", pattern_bn_html, pattern_bn_count, True),
+        ("NIFTY", "&#128202; NIFTY", pattern_nifty_html, pattern_nifty_count, False),
+        ("SENSEX", "&#128202; SENSEX", pattern_sx_html, pattern_sx_count, False),
+    ])
+    pattern_count = pattern_bn_count + pattern_nifty_count + pattern_sx_count
 
     return f"""<!DOCTYPE html>
 <html lang="en">
@@ -2345,6 +3441,104 @@ def build_page(selected_date: str = None, selected_slot: str = SLOT_ALL,
   .tab-btn.active .pos-pill {{ background: var(--green-bg); border-color: var(--green-border); color: var(--green); }}
   .tab-btn.active .pos-pill-sx {{ background: var(--purple-bg); border-color: var(--purple-border); color: var(--purple); }}
 
+  /* ── INSTRUMENT SWITCH SUB-TABS (Dual Backtest & Day-Breakout) ── */
+  .instr-switch-tabs {{
+    display: flex; gap: 8px; flex-wrap: wrap;
+    padding: 10px 12px; margin-bottom: 12px;
+    background: var(--surface); border: 1px solid var(--border);
+    border-radius: 8px;
+  }}
+  .instr-switch-btn {{
+    display: flex; align-items: center; gap: 7px;
+    padding: 7px 16px; border-radius: 6px;
+    border: 1px solid var(--border); background: var(--surface2);
+    color: var(--text-muted); font-size: 13px; font-weight: 600;
+    font-family: 'Inter', sans-serif; cursor: pointer;
+    transition: all 0.15s;
+  }}
+  .instr-switch-btn:hover {{ color: var(--text); border-color: var(--accent); }}
+  .instr-switch-btn.active {{
+    background: var(--purple-bg); border-color: var(--purple-border);
+    color: var(--purple); box-shadow: 0 1px 4px rgba(126,34,206,0.25);
+  }}
+  .instr-switch-pill {{
+    background: var(--surface); border: 1px solid var(--border);
+    color: var(--text-muted); padding: 1px 7px; border-radius: 10px;
+    font-size: 10px; font-weight: 700; font-family: 'JetBrains Mono', monospace;
+  }}
+  .instr-switch-btn.active .instr-switch-pill {{
+    background: #ffffff; border-color: var(--purple-border); color: var(--purple);
+  }}
+
+  /* ── STRATEGY P&L GRAPH VIEW TABS ── */
+  .pnl-tabs {{
+    display: inline-flex; gap: 6px; padding: 4px;
+    background: var(--surface); border: 1px solid var(--border);
+    border-radius: 8px; margin-bottom: 12px;
+  }}
+  .pnl-tab {{
+    border: none; background: transparent; color: var(--text-muted);
+    padding: 7px 16px; border-radius: 6px; cursor: pointer;
+    font-size: 13px; font-weight: 600; font-family: 'Inter', sans-serif;
+    transition: all 0.15s;
+  }}
+  .pnl-tab:hover {{ color: var(--text); }}
+  .pnl-tab.active {{
+    background: var(--purple-bg); color: var(--purple);
+    box-shadow: 0 1px 4px rgba(126,34,206,0.25);
+  }}
+  .pnl-toggle-btn {{
+    display: inline-flex; align-items: center; gap: 6px;
+    border: 1px solid var(--border); background: var(--surface);
+    color: var(--text-muted); padding: 8px 16px; border-radius: 8px;
+    cursor: pointer; font-size: 13px; font-weight: 600;
+    font-family: 'Inter', sans-serif; transition: all 0.15s;
+  }}
+  .pnl-toggle-btn:hover {{ color: var(--text); border-color: var(--accent); }}
+  .pnl-toggle-btn.active {{
+    background: var(--purple-bg); color: var(--purple);
+    border-color: var(--purple-border);
+    box-shadow: 0 1px 4px rgba(126,34,206,0.25);
+  }}
+  #strategy-pnl-modal .modal-body {{
+    display: flex; flex-direction: column; overflow: hidden;
+  }}
+  #real-pnl-modal .modal-box {{ display: flex; flex-direction: column; }}
+  #real-pnl-modal .modal-body {{
+    display: flex; flex-direction: column; overflow: hidden; padding: 12px;
+  }}
+  #real-pnl-modal .modal-body > div:first-child {{ flex: none; }}
+  #real-pnl-modal #real-pnl-stats {{ flex: none; }}
+  .strategy-pnl-layout {{
+    display: flex; gap: 14px; flex: 1; min-height: 0;
+  }}
+  .strategy-pnl-chart-col {{
+    flex: 0 0 75%; max-width: 75%; min-width: 0;
+    display: flex; flex-direction: column;
+  }}
+  .strategy-pnl-legend-col {{
+    flex: 1 1 25%; min-width: 0; min-height: 0;
+    display: flex; flex-direction: column; gap: 10px;
+  }}
+  .strategy-pnl-legend-col #strategy-pnl-desc {{
+    font-size: 11px; line-height: 1.4; margin: 0; padding: 0;
+    text-align: left; max-height: 5.6em; overflow: hidden;
+  }}
+  .strategy-pnl-legend-col #strategy-pnl-sources {{
+    display: flex; flex-direction: column; gap: 8px;
+    margin: 0; padding: 10px 12px; overflow-y: auto;
+    flex: 1; min-height: 0;
+  }}
+  .strategy-pnl-legend-col .s-item {{
+    padding-bottom: 6px; border-bottom: 1px solid var(--border-light);
+  }}
+  .strategy-pnl-legend-col .s-item:last-child {{
+    border-bottom: none; padding-bottom: 0;
+  }}
+  .strategy-pnl-legend-col .s-lbl {{
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 100%;
+  }}
+
   /* ── TRADES SUMMARY MODAL ── */
   .modal-overlay {{
     display: none; position: fixed; inset: 0;
@@ -2409,6 +3603,15 @@ def build_page(selected_date: str = None, selected_slot: str = SLOT_ALL,
     cursor: pointer; vertical-align: middle; transition: background 0.15s, border-color 0.15s;
   }}
   .pnl-icon-btn:hover {{ background: var(--accent-bg); border-color: var(--accent); }}
+
+  /* ── 3-LEG MODAL: fit content to screen width (no horizontal scroll) ── */
+  #threeleg-summary-modal .modal-body {{ padding: 14px; }}
+  #threeleg-summary-modal .table-wrap {{ overflow-x: hidden; }}
+  #threeleg-summary-modal .table-wrap table {{ white-space: normal; }}
+  #threeleg-summary-modal .table-wrap thead th,
+  #threeleg-summary-modal .table-wrap td.mono {{ white-space: nowrap; }}
+  #threeleg-summary-modal .table-wrap tbody tr td {{ padding: 7px 10px; }}
+  #threeleg-summary-modal .summary-bar {{ gap: 14px 20px; }}
 
   /* ── CONTENT ── */
   .content {{ padding: 0 24px 32px; overflow-x: auto; }}
@@ -2522,12 +3725,13 @@ def build_page(selected_date: str = None, selected_slot: str = SLOT_ALL,
     <button class="btn-refresh" onclick="location.reload()">&#8635; Refresh Now</button>
     <button class="btn-summary" onclick="openDualBacktestSummary()" style="background:#7e22ce; color:#ffffff; border-color:#d8b4fe; font-weight:700; box-shadow:0 1px 4px rgba(126,34,206,0.35);">&#127919; Dual Backtest Summary</button>
     <button class="btn-summary" onclick="openStrategyPnlGraph()" style="background:#0f766e; color:#ffffff; border-color:#5eead4; font-weight:700;">&#128200; Strategy P&amp;L Graph</button>
-    <!-- Day‑Breakout summary buttons -->
-    <button class="btn-summary" onclick="openDayBreakoutSummary('NIFTY')">&#128202; Day‑Breakout NIFTY</button>
-    <button class="btn-summary" onclick="openDayBreakoutSummary('SENSEX')">&#128202; Day‑Breakout SENSEX</button>
-    <button class="btn-summary" onclick="openDayBreakoutSummary('COMBINATION')">&#128202; Day‑Breakout Combination</button>
+    <button class="btn-summary" onclick="openRealPnl()" style="background:#15803d; color:#ffffff; border-color:#86efac; font-weight:700;">&#128200; Real P&amp;L (FY)</button>
+    <!-- Day‑Breakout summary button (Combination / NIFTY / SENSEX tabs inside) -->
+    <button class="btn-summary" onclick="openDayBreakoutSummary()">&#128202; Day‑Breakout Summary</button>
     <!-- 3-Leg Strategy summary button -->
     <button class="btn-summary" onclick="open3LegSummary()">&#128200; 3-Leg Strategy</button>
+    <!-- Pattern Strategy summary button -->
+    <button class="btn-summary" onclick="openPatternSummary()" style="background:#b45309; color:#ffffff; border-color:#fcd34d; font-weight:700;">&#128301; Pattern Strategy</button>
   </div>
 </div>
 
@@ -2594,48 +3798,18 @@ def build_page(selected_date: str = None, selected_slot: str = SLOT_ALL,
   </div>
 </div>
 
-    <!-- Day‑Breakout Summary Modals -->
-    <div id="daybreakout-summary-modal-bn" class="modal-overlay" onclick="closeDayBreakoutSummaryOnBackdrop(event, 'NIFTY')">
-      <div class="modal-box" role="dialog" aria-modal="true" aria-labelledby="daybreakout-summary-title-bn">
+    <!-- Day‑Breakout Summary Modal (Combination / NIFTY / SENSEX) -->
+    <div id="daybreakout-summary-modal" class="modal-overlay" onclick="closeDayBreakoutSummaryOnBackdrop(event)">
+      <div class="modal-box" role="dialog" aria-modal="true" aria-labelledby="daybreakout-summary-title">
         <div class="modal-header">
-          <h2 id="daybreakout-summary-title-bn">
-            NIFTY Day‑Breakout Summary
-            <span class="modal-badge">{bn_daybreakout_count} entries</span>
-          </h2>
-          <button type="button" class="modal-close" onclick="closeDayBreakoutSummary('NIFTY')" aria-label="Close">&times;</button>
-        </div>
-        <div class="modal-body">
-          {bn_daybreakout_html}
-        </div>
-      </div>
-    </div>
-
-    <div id="daybreakout-summary-modal-sx" class="modal-overlay" onclick="closeDayBreakoutSummaryOnBackdrop(event, 'SENSEX')">
-      <div class="modal-box" role="dialog" aria-modal="true" aria-labelledby="daybreakout-summary-title-sx">
-        <div class="modal-header">
-          <h2 id="daybreakout-summary-title-sx">
-            SENSEX Day‑Breakout Summary
-            <span class="modal-badge">{sx_daybreakout_count} entries</span>
-          </h2>
-          <button type="button" class="modal-close" onclick="closeDayBreakoutSummary('SENSEX')" aria-label="Close">&times;</button>
-        </div>
-        <div class="modal-body">
-          {sx_daybreakout_html}
-        </div>
-      </div>
-    </div>
-
-    <div id="daybreakout-summary-modal-comb" class="modal-overlay" onclick="closeDayBreakoutSummaryOnBackdrop(event, 'COMBINATION')">
-      <div class="modal-box" role="dialog" aria-modal="true" aria-labelledby="daybreakout-summary-title-comb">
-        <div class="modal-header">
-          <h2 id="daybreakout-summary-title-comb">
-            Combination Day‑Breakout Summary (Nearest Expiry)
+          <h2 id="daybreakout-summary-title">
+            &#128202; Day‑Breakout Summary (Combination / NIFTY / SENSEX)
             <span class="modal-badge">{comb_daybreakout_count} entries</span>
           </h2>
-          <button type="button" class="modal-close" onclick="closeDayBreakoutSummary('COMBINATION')" aria-label="Close">&times;</button>
+          <button type="button" class="modal-close" onclick="closeDayBreakoutSummary()" aria-label="Close">&times;</button>
         </div>
         <div class="modal-body">
-          {comb_daybreakout_html}
+          {daybreakout_html}
         </div>
       </div>
     </div>
@@ -2645,7 +3819,7 @@ def build_page(selected_date: str = None, selected_slot: str = SLOT_ALL,
       <div class="modal-box" role="dialog" aria-modal="true" aria-labelledby="threeleg-summary-title">
         <div class="modal-header">
           <h2 id="threeleg-summary-title">
-            3-Leg Strategy P&amp;L Analysis
+            3-Leg Strategy P&amp;L Analysis (Bank Nifty / SN Combination)
             <span class="modal-badge">{threeleg_count} days</span>
           </h2>
           <button type="button" class="modal-close" onclick="close3LegSummary()" aria-label="Close">&times;</button>
@@ -2656,12 +3830,28 @@ def build_page(selected_date: str = None, selected_slot: str = SLOT_ALL,
       </div>
     </div>
 
+    <!-- Pattern Strategy Summary Modal -->
+    <div id="pattern-summary-modal" class="modal-overlay" onclick="closePatternSummaryOnBackdrop(event)">
+      <div class="modal-box" role="dialog" aria-modal="true" aria-labelledby="pattern-summary-title">
+        <div class="modal-header">
+          <h2 id="pattern-summary-title">
+            &#128301; Pattern Strategy — 5m Candle Patterns (Bank Nifty / NIFTY / SENSEX)
+            <span class="modal-badge">{pattern_count} trades</span>
+          </h2>
+          <button type="button" class="modal-close" onclick="closePatternSummary()" aria-label="Close">&times;</button>
+        </div>
+        <div class="modal-body">
+          {pattern_html}
+        </div>
+      </div>
+    </div>
+
     <!-- Dual Backtest Summary Modal -->
     <div id="dual-backtest-summary-modal" class="modal-overlay" onclick="closeDualBacktestSummaryOnBackdrop(event)">
       <div class="modal-box" role="dialog" aria-modal="true" aria-labelledby="dual-backtest-summary-title" style="max-width:100vw; width:100vw;">
         <div class="modal-header">
           <h2 id="dual-backtest-summary-title">
-            🎯 Dual Strategy Backtest (Both Trades at a Time &mdash; Nearest Expiry Combination)
+            🎯 Dual Strategy Backtest (Both Trades at a Time &mdash; Combination / NIFTY / SENSEX)
             <span class="modal-badge">{dual_backtest_count} trades</span>
           </h2>
           <button type="button" class="modal-close" onclick="closeDualBacktestSummary()" aria-label="Close">&times;</button>
@@ -2679,9 +3869,45 @@ def build_page(selected_date: str = None, selected_slot: str = SLOT_ALL,
           <button type="button" class="modal-close" onclick="closeStrategyPnlGraph()" aria-label="Close">&times;</button>
         </div>
         <div class="modal-body">
-          <p class="no-data" style="margin-top:0;">Cumulative realized P&amp;L by trade date. Each line aggregates that strategy’s P&amp;L from the first backtest date onward. Solid = REVERSE; dashed = NO-REVERSE.</p>
-          <div id="strategy-pnl-chart-wrap" style="position:relative;width:100%;height:calc(100vh - 230px);min-height:280px;background:var(--surface);border:1px solid var(--border);border-radius:10px;padding:12px;"><canvas id="strategy-pnl-canvas" style="width:100%;height:100%;"></canvas><div id="strategy-pnl-tooltip" style="display:none;position:absolute;z-index:5;pointer-events:none;padding:9px 11px;border:1px solid var(--border);border-radius:8px;background:var(--surface2);box-shadow:0 8px 24px rgba(0,0,0,.35);font:12px system-ui;white-space:nowrap;"></div></div>
-          <div id="strategy-pnl-sources" class="summary-bar" style="margin-top:14px;"></div>
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-bottom:12px;">
+            <div class="pnl-tabs" role="tablist" aria-label="Strategy P&amp;L view" style="margin-bottom:0;">
+              <button type="button" class="pnl-tab active" data-view="dual" role="tab" aria-selected="true" onclick="switchStrategyPnlView('dual')">Dual · Both Modes Combined</button>
+              <button type="button" class="pnl-tab" data-view="nondual" role="tab" aria-selected="false" onclick="switchStrategyPnlView('nondual')">Day Breakout · Non-Dual</button>
+            </div>
+            <button type="button" id="strategy-pnl-chart-toggle" class="pnl-toggle-btn" aria-pressed="false" title="Toggle bar chart" onclick="toggleStrategyPnlChartType()">&#128202; Bar Chart</button>
+          </div>
+          <div class="strategy-pnl-layout">
+            <div class="strategy-pnl-chart-col">
+              <div id="strategy-pnl-chart-wrap" style="position:relative;width:100%;flex:1;min-height:0;background:var(--surface);border:1px solid var(--border);border-radius:10px;padding:12px;"><canvas id="strategy-pnl-canvas" style="width:100%;height:100%;"></canvas><div id="strategy-pnl-tooltip" style="display:none;position:absolute;z-index:5;pointer-events:none;padding:9px 11px;border:1px solid var(--border);border-radius:8px;background:var(--surface2);box-shadow:0 8px 24px rgba(0,0,0,.35);font:12px system-ui;white-space:nowrap;"></div></div>
+            </div>
+            <div class="strategy-pnl-legend-col">
+              <p id="strategy-pnl-desc" class="no-data"></p>
+              <div id="strategy-pnl-sources" class="summary-bar"></div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div id="real-pnl-modal" class="modal-overlay" onclick="closeRealPnlOnBackdrop(event)" style="padding:0;">
+      <div class="modal-box" role="dialog" aria-modal="true" aria-labelledby="real-pnl-title" style="width:100vw;height:100vh;max-width:none;max-height:none;border-radius:0;">
+        <div class="modal-header">
+          <h2 id="real-pnl-title">Real P&amp;L · Live Trades — Financial Year</h2>
+          <button type="button" class="modal-close" onclick="closeRealPnl()" aria-label="Close">&times;</button>
+        </div>
+        <div class="modal-body">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-bottom:12px;">
+            <p id="real-pnl-desc" class="no-data" style="margin:0;">Loading tradebook…</p>
+            <div class="pnl-tabs" role="tablist" aria-label="Real P&amp;L period" style="margin-bottom:0;">
+              <button type="button" class="pnl-tab" data-view="daily" role="tab" aria-selected="false" onclick="setRealPnlView('daily')">Daily</button>
+              <button type="button" class="pnl-tab" data-view="weekly" role="tab" aria-selected="false" onclick="setRealPnlView('weekly')">Weekly</button>
+              <button type="button" class="pnl-tab" data-view="monthly" role="tab" aria-selected="false" onclick="setRealPnlView('monthly')">Monthly</button>
+              <button type="button" class="pnl-tab active" data-view="yearly" role="tab" aria-selected="true" onclick="setRealPnlView('yearly')">Yearly</button>
+              <button type="button" class="pnl-toggle-btn" onclick="loadRealPnl()" title="Reload tradebook file">&#8635;</button>
+            </div>
+          </div>
+          <div style="position:relative;width:100%;flex:1;min-height:0;background:var(--surface);border:1px solid var(--border);border-radius:10px;padding:12px;"><canvas id="real-pnl-canvas" style="width:100%;height:100%;"></canvas><div id="real-pnl-tooltip" style="display:none;position:absolute;z-index:5;pointer-events:none;padding:8px 11px;border:1px solid var(--border);border-radius:8px;background:var(--surface2);box-shadow:0 8px 24px rgba(0,0,0,.35);font:12px system-ui;white-space:nowrap;"></div></div>
+          <div id="real-pnl-stats" class="summary-bar" style="margin-top:12px;"></div>
         </div>
       </div>
     </div>
@@ -2702,6 +3928,68 @@ def build_page(selected_date: str = None, selected_slot: str = SLOT_ALL,
 <script>
   const strategyPnlData = {strategy_pnl_json};
   let strategyPnlSegments = [];
+  let strategyPnlView = 'dual';
+  const STRATEGY_PNL_PALETTE = {{
+    'NIFTY': '#a855f7', 'SENSEX': '#06b6d4', 'COMBINATION': '#f59e0b',
+    'NIFTY REVERSE': '#a855f7', 'NIFTY NO-REVERSE': '#d8b4fe',
+    'SENSEX REVERSE': '#06b6d4', 'SENSEX NO-REVERSE': '#67e8f9',
+    'COMBINATION REVERSE': '#f59e0b', 'COMBINATION NO-REVERSE': '#ec4899'
+  }};
+
+  function switchStrategyPnlView(view) {{
+    strategyPnlView = view;
+    document.querySelectorAll('.pnl-tab').forEach(btn => {{
+      const active = btn.dataset.view === view;
+      btn.classList.toggle('active', active);
+      btn.setAttribute('aria-selected', active ? 'true' : 'false');
+    }});
+    drawStrategyPnlGraph();
+  }}
+
+  let strategyPnlChartType = 'line';
+  let strategyPnlBars = [];
+
+  function toggleStrategyPnlChartType() {{
+    strategyPnlChartType = strategyPnlChartType === 'bar' ? 'line' : 'bar';
+    const btn = document.getElementById('strategy-pnl-chart-toggle');
+    if (btn) {{
+      const isBar = strategyPnlChartType === 'bar';
+      btn.classList.toggle('active', isBar);
+      btn.setAttribute('aria-pressed', isBar ? 'true' : 'false');
+      btn.innerHTML = isBar ? '&#128200; Line Chart' : '&#128202; Bar Chart';
+    }}
+    drawStrategyPnlGraph();
+  }}
+
+  function buildStrategyPnlSeries() {{
+    const instruments = ['NIFTY', 'SENSEX', 'COMBINATION'];
+    const modes = ['REVERSE', 'NO-REVERSE'];
+    const series = [];
+    if (strategyPnlView === 'dual') {{
+      // Dual: merged backtests, one combined line per instrument.
+      instruments.forEach(instrument => {{
+        const item = (strategyPnlData.dual || {{}})[instrument];
+        if (!item || !item.daily) return;
+        series.push({{
+          label: instrument, color: STRATEGY_PNL_PALETTE[instrument], mode: 'DUAL',
+          raw: item.daily, source: item.source, trades: item.trades || 0
+        }});
+      }});
+    }} else {{
+      // Non-dual: REVERSE and NO-REVERSE kept separate (six lines).
+      instruments.forEach(instrument => modes.forEach(mode => {{
+        const item = (strategyPnlData.nondual || {{}})[instrument];
+        const modeData = item && item.modes && item.modes[mode];
+        if (!modeData || !modeData.daily) return;
+        const label = `${{instrument}} ${{mode}}`;
+        series.push({{
+          label, color: STRATEGY_PNL_PALETTE[label], mode, raw: modeData.daily,
+          source: item.source, trades: modeData.trades || 0
+        }});
+      }}));
+    }}
+    return series;
+  }}
 
   function drawStrategyPnlGraph() {{
     const canvas = document.getElementById('strategy-pnl-canvas');
@@ -2712,30 +4000,21 @@ def build_page(selected_date: str = None, selected_slot: str = SLOT_ALL,
     canvas.width = rect.width * dpr; canvas.height = rect.height * dpr;
     const ctx = canvas.getContext('2d'); ctx.scale(dpr, dpr);
     strategyPnlSegments = [];
+    strategyPnlBars = [];
     const w = rect.width, h = rect.height;
     ctx.clearRect(0, 0, w, h);
-    const palette = {{
-      'NIFTY REVERSE': '#a855f7', 'NIFTY NO-REVERSE': '#d8b4fe',
-      'SENSEX REVERSE': '#06b6d4', 'SENSEX NO-REVERSE': '#67e8f9',
-      'COMBINATION REVERSE': '#f59e0b', 'COMBINATION NO-REVERSE': '#ec4899'
-    }};
-    const instruments = ['NIFTY', 'SENSEX', 'COMBINATION'];
-    const modes = ['REVERSE', 'NO-REVERSE'];
-    const dates = [...new Set(instruments.flatMap(i => modes.flatMap(m => Object.keys(strategyPnlData[i][m].daily))))].sort();
-    const series = [];
-    instruments.forEach(instrument => modes.forEach(mode => {{
-      const raw = strategyPnlData[instrument][mode].daily;
-      let runningTotal = 0, started = false;
-      const cumulative = {{}};
-      dates.forEach(date => {{
-        if (date in raw) {{ runningTotal += Number(raw[date]); started = true; }}
-        if (started) cumulative[date] = runningTotal;
-      }});
-      if (started) series.push({{
-        label: `${{instrument}} ${{mode}}`, color: palette[`${{instrument}} ${{mode}}`], mode,
-        values: cumulative, source: strategyPnlData[instrument].source
-      }});
-    }}));
+    const isDual = strategyPnlView === 'dual';
+    const isBar = strategyPnlChartType === 'bar';
+    const series = buildStrategyPnlSeries();
+    const dates = [...new Set(series.flatMap(s => Object.keys(s.raw)))].sort();
+    const desc = document.getElementById('strategy-pnl-desc');
+    if (desc) desc.textContent = isBar
+      ? (isDual
+          ? 'Dual strategy — cumulative realized P&L per instrument. Each bar uses its instrument color.'
+          : 'Day Breakout (non-dual) — cumulative realized P&L per instrument and mode. Each bar uses its own color.')
+      : (isDual
+          ? 'Dual strategy — each line combines REVERSE and NO-REVERSE trades for one instrument. Cumulative realized P&L by trade date.'
+          : 'Day Breakout (non-dual) — REVERSE and NO-REVERSE tracked separately per instrument. Solid = REVERSE; dashed = NO-REVERSE.');
     const sources = document.getElementById('strategy-pnl-sources');
     if (!dates.length) {{
       ctx.fillStyle = '#94a3b8'; ctx.font = '14px system-ui'; ctx.textAlign = 'center';
@@ -2743,6 +4022,15 @@ def build_page(selected_date: str = None, selected_slot: str = SLOT_ALL,
       sources.innerHTML = '<span class="muted">No matching backtest CSV files.</span>';
       return;
     }}
+    // Cumulative P&L per series (line and bar modes).
+    series.forEach(s => {{
+      s.values = {{}};
+      let runningTotal = 0, started = false;
+      dates.forEach(date => {{
+        if (date in s.raw) {{ runningTotal += Number(s.raw[date]); started = true; }}
+        if (started) s.values[date] = runningTotal;
+      }});
+    }});
     const allValues = series.flatMap(s => Object.values(s.values).map(Number));
     let minY = Math.min(0, ...allValues), maxY = Math.max(0, ...allValues);
     const padding = (maxY - minY) * 0.10 || 1; minY -= padding; maxY += padding;
@@ -2757,35 +4045,83 @@ def build_page(selected_date: str = None, selected_slot: str = SLOT_ALL,
       ctx.beginPath(); ctx.moveTo(pad.left, yy); ctx.lineTo(w - pad.right, yy); ctx.stroke();
       ctx.fillText(value.toLocaleString('en-IN', {{ maximumFractionDigits: 0 }}), pad.left - 8, yy + 3);
     }}
-    const tickCount = Math.min(10, dates.length), tickIndices = new Set(Array.from({{length: tickCount}}, (_, i) => Math.round(i * (dates.length - 1) / Math.max(1, tickCount - 1))));
+    const zeroY = y(0);
+    ctx.strokeStyle = '#cbd5e1'; ctx.lineWidth = 1.5;
+    ctx.beginPath(); ctx.moveTo(pad.left, zeroY); ctx.lineTo(w - pad.right, zeroY); ctx.stroke();
+    ctx.textAlign = 'right'; ctx.fillStyle = '#cbd5e1';
+    ctx.fillText('0', pad.left - 8, zeroY + 3);
     ctx.textAlign = 'center';
-    tickIndices.forEach(i => ctx.fillText(dates[i].slice(5), x(i), h - pad.bottom + 18));
-    series.forEach(s => {{
-      ctx.strokeStyle = s.color; ctx.fillStyle = s.color;
-      ctx.lineWidth = s.label.startsWith('COMBINATION') ? 3.5 : 2;
-      ctx.setLineDash(s.mode === 'NO-REVERSE' ? [6, 4] : []);
-      let started = false;
-      let previous = null;
-      ctx.beginPath();
-      dates.forEach((date, i) => {{
-        if (!(date in s.values)) {{ if (started) ctx.stroke(); started = false; return; }}
-        const px = x(i), py = y(Number(s.values[date]));
-        const point = {{ x: px, y: py, value: Number(s.values[date]), date }};
-        if (previous) strategyPnlSegments.push({{ x1: previous.x, y1: previous.y, v1: previous.value, d1: previous.date, x2: px, y2: py, v2: point.value, d2: date, label: s.label, color: s.color }});
-        else if (dates.length === 1) strategyPnlSegments.push({{ x1: px, y1: py, v1: point.value, d1: date, x2: px, y2: py, v2: point.value, d2: date, label: s.label, color: s.color }});
-        if (!started) {{ ctx.beginPath(); ctx.moveTo(px, py); started = true; }}
-        else ctx.lineTo(px, py);
-        previous = point;
+    if (isBar) {{
+      const slotW = plotW / series.length;
+      ctx.fillStyle = '#94a3b8';
+      series.forEach((s, i) => ctx.fillText(s.label, pad.left + (i + 0.5) * slotW, h - pad.bottom + 18));
+    }} else {{
+      const tickCount = Math.min(10, dates.length), tickIndices = new Set(Array.from({{length: tickCount}}, (_, i) => Math.round(i * (dates.length - 1) / Math.max(1, tickCount - 1))));
+      tickIndices.forEach(i => ctx.fillText(dates[i].slice(5), x(i), h - pad.bottom + 18));
+    }}
+    if (isBar) {{
+      const slotW = plotW / series.length;
+      const barW = Math.max(8, Math.min(90, slotW * 0.55));
+      series.forEach((s, i) => {{
+        const total = Object.values(s.raw).reduce((sum, value) => sum + Number(value), 0);
+        const valueY = y(total);
+        const barX = pad.left + (i + 0.5) * slotW - barW / 2;
+        const barY = Math.min(zeroY, valueY);
+        const barH = Math.max(1, Math.abs(valueY - zeroY));
+        const barColor = s.color;
+        ctx.fillStyle = barColor;
+        ctx.globalAlpha = total >= 0 ? 0.92 : 0.6;
+        ctx.fillRect(barX, barY, barW, barH);
+        ctx.globalAlpha = 1;
+        strategyPnlBars.push({{
+          x: barX, y: barY, w: barW, h: barH,
+          value: total, label: s.label, color: barColor
+        }});
       }});
-      ctx.stroke();
-      ctx.setLineDash([]);
-    }});
+    }} else {{
+      series.forEach(s => {{
+        ctx.strokeStyle = s.color; ctx.fillStyle = s.color;
+        ctx.lineWidth = s.label.startsWith('COMBINATION') ? 3.5 : 2;
+        ctx.setLineDash(!isDual && s.mode === 'NO-REVERSE' ? [6, 4] : []);
+        let started = false;
+        let previous = null;
+        ctx.beginPath();
+        dates.forEach((date, i) => {{
+          if (!(date in s.values)) {{ if (started) ctx.stroke(); started = false; return; }}
+          const px = x(i), py = y(Number(s.values[date]));
+          const point = {{ x: px, y: py, value: Number(s.values[date]), date }};
+          if (previous) strategyPnlSegments.push({{ x1: previous.x, y1: previous.y, v1: previous.value, d1: previous.date, x2: px, y2: py, v2: point.value, d2: date, label: s.label, color: s.color }});
+          else if (dates.length === 1) strategyPnlSegments.push({{ x1: px, y1: py, v1: point.value, d1: date, x2: px, y2: py, v2: point.value, d2: date, label: s.label, color: s.color }});
+          if (!started) {{ ctx.beginPath(); ctx.moveTo(px, py); started = true; }}
+          else ctx.lineTo(px, py);
+          previous = point;
+        }});
+        ctx.stroke();
+        ctx.setLineDash([]);
+      }});
+    }}
     sources.innerHTML = series.map(s => {{
-      const lastDate = dates[dates.length - 1], lastValue = s.values[lastDate];
-      return `<span class="s-item"><strong style="color:${{s.color}}">${{s.label}}</strong><span class="s-lbl">Latest cumulative: Rs. ${{Number(lastValue).toLocaleString('en-IN', {{minimumFractionDigits:2, maximumFractionDigits:2}})}}</span><span class="s-lbl">${{s.source || 'No source file'}}</span></span>`;
+      const availableDates = dates.filter(date => date in s.values);
+      const lastDate = availableDates[availableDates.length - 1];
+      const lastValue = lastDate ? s.values[lastDate] : 0;
+      const valueLabel = isBar ? 'Cumulative' : 'Latest cumulative';
+      const sourceLabel = Array.isArray(s.source) ? s.source.join(', ') : (s.source || 'No source file');
+      return `<span class="s-item"><strong style="color:${{s.color}}">${{s.label}}</strong><span class="s-lbl">${{valueLabel}}: Rs. ${{Number(lastValue).toLocaleString('en-IN', {{minimumFractionDigits:2, maximumFractionDigits:2}})}}</span><span class="s-lbl">${{s.trades}} trades</span><span class="s-lbl">${{sourceLabel}}</span></span>`;
     }}).join('');
     canvas.onmousemove = event => {{
       const bounds = canvas.getBoundingClientRect(), mx = event.clientX - bounds.left, my = event.clientY - bounds.top;
+      const tooltip = document.getElementById('strategy-pnl-tooltip');
+      if (isBar) {{
+        const hit = strategyPnlBars.find(bar =>
+          mx >= bar.x - 1 && mx <= bar.x + bar.w + 1 && my >= bar.y - 3 && my <= bar.y + bar.h + 3
+        );
+        if (!hit) {{ tooltip.style.display = 'none'; return; }}
+        tooltip.innerHTML = `<strong style="color:${{hit.color}}">${{hit.label}}</strong><br>Cumulative P&amp;L: Rs. ${{Number(hit.value).toLocaleString('en-IN', {{minimumFractionDigits:2, maximumFractionDigits:2}})}}`;
+        tooltip.style.display = 'block';
+        tooltip.style.left = Math.min(mx + 14, bounds.width - tooltip.offsetWidth - 8) + 'px';
+        tooltip.style.top = Math.max(8, Math.min(my + 14, bounds.height - tooltip.offsetHeight - 8)) + 'px';
+        return;
+      }}
       let closest = null, closestDistance = Infinity;
       strategyPnlSegments.forEach(segment => {{
         const dx = segment.x2 - segment.x1, dy = segment.y2 - segment.y1;
@@ -2795,7 +4131,6 @@ def build_page(selected_date: str = None, selected_slot: str = SLOT_ALL,
         const distance = Math.hypot(mx - px, my - py);
         if (distance < closestDistance) {{ closestDistance = distance; closest = {{ segment, t, px, py }}; }}
       }});
-      const tooltip = document.getElementById('strategy-pnl-tooltip');
       if (!closest || closestDistance > 16) {{ tooltip.style.display = 'none'; return; }}
       const {{ segment, t }} = closest;
       const value = segment.v1 + (segment.v2 - segment.v1) * t;
@@ -2806,6 +4141,7 @@ def build_page(selected_date: str = None, selected_slot: str = SLOT_ALL,
       tooltip.style.top = Math.max(8, Math.min(my + 14, bounds.height - tooltip.offsetHeight - 8)) + 'px';
     }};
     canvas.onmouseleave = () => {{ document.getElementById('strategy-pnl-tooltip').style.display = 'none'; }};
+    canvas.style.cursor = isBar ? 'pointer' : 'crosshair';
   }}
 
   function openStrategyPnlGraph() {{
@@ -2922,6 +4258,193 @@ def build_page(selected_date: str = None, selected_slot: str = SLOT_ALL,
     if (event.target.id === 'breakdown-30min-modal') close30MinModal();
   }}
 
+  // ── Real P&L (Angel tradebook file, per period) ───────────────
+  let realPnlData = null;
+  let realPnlView = 'yearly';
+  let realPnlChartGeom = null;
+
+  function bindRealPnlTooltip() {{
+    const canvas = document.getElementById('real-pnl-canvas');
+    const tip = document.getElementById('real-pnl-tooltip');
+    if (!canvas || !tip || canvas._tipBound) return;
+    canvas._tipBound = true;
+    canvas.addEventListener('mousemove', ev => {{
+      const g = realPnlChartGeom;
+      if (!g || !g.n) {{ tip.style.display = 'none'; return; }}
+      const rect = canvas.getBoundingClientRect();
+      const mx = ev.clientX - rect.left;
+      let best = 0, bd = Infinity;
+      for (let i = 0; i < g.n; i++) {{
+        const d = Math.abs(g.x(i) - mx);
+        if (d < bd) {{ bd = d; best = i; }}
+      }}
+      const p = g.pts[best];
+      const cum = g.values[best];
+      const period = g.rawValues[best];
+      const fmt = v => 'Rs. ' + v.toLocaleString('en-IN', {{maximumFractionDigits: 2}});
+      const cls = v => v >= 0 ? 'pnl-positive' : 'pnl-negative';
+      let extra = '';
+      if (p.days) extra += ' · ' + p.days + ' day(s)';
+      if (p.fills) extra += ' · ' + p.fills + ' trade(s)';
+      tip.innerHTML = '<strong>' + p.label + '</strong><br>' +
+        'Cumulative: <span class="' + cls(cum) + '">' + fmt(cum) + '</span><br>' +
+        'Period: <span class="' + cls(period) + '">' + fmt(period) + '</span>' + extra;
+      tip.style.display = 'block';
+      const dotX = g.x(best), dotY = g.y(g.values[best]);
+      tip.style.left = Math.min(Math.max(dotX + 10, 4), rect.width - 200) + 'px';
+      tip.style.top = Math.min(Math.max(dotY - 12, 4), rect.height - 80) + 'px';
+    }});
+    canvas.addEventListener('mouseleave', () => {{ tip.style.display = 'none'; }});
+  }}
+
+  function setRealPnlView(view) {{
+    realPnlView = view;
+    document.querySelectorAll('#real-pnl-modal .pnl-tab').forEach(b => {{
+      const active = b.dataset.view === view;
+      b.classList.toggle('active', active);
+      b.setAttribute('aria-selected', active ? 'true' : 'false');
+    }});
+    loadRealPnl();
+  }}
+
+  function openRealPnl() {{
+    const modal = document.getElementById('real-pnl-modal');
+    if (modal) modal.classList.add('show');
+    document.body.style.overflow = 'hidden';
+    bindRealPnlTooltip();
+    loadRealPnl();
+  }}
+  function closeRealPnl() {{
+    const modal = document.getElementById('real-pnl-modal');
+    if (modal) modal.classList.remove('show');
+    document.body.style.overflow = '';
+  }}
+  function closeRealPnlOnBackdrop(event) {{
+    if (event.target.id === 'real-pnl-modal') closeRealPnl();
+  }}
+  window.addEventListener('resize', () => {{
+    const m = document.getElementById('real-pnl-modal');
+    if (m && m.classList.contains('show')) drawRealPnlChart();
+  }});
+
+  function loadRealPnl() {{
+    const desc = document.getElementById('real-pnl-desc');
+    const stats = document.getElementById('real-pnl-stats');
+    if (desc) desc.textContent = 'Loading tradebook…';
+    if (stats) stats.innerHTML = '';
+    fetch('/api/real-pnl?view=' + encodeURIComponent(realPnlView))
+      .then(r => r.json().then(j => {{ if (!r.ok) throw new Error(j.error || ('HTTP ' + r.status)); return j; }}))
+      .then(data => {{
+        realPnlData = data;
+        const d = document.getElementById('real-pnl-desc');
+        if (d) d.textContent = data.note || ((data.source ? data.source + ' · ' : '') +
+          (data.points || []).length + ' point(s) · ' + (data.trades || 0) +
+          ' realized trade(s) (FIFO-matched fills, excl. charges). FY Net (Statement) comes from the P&L workbook.');
+        renderRealPnlStats(data);
+        requestAnimationFrame(drawRealPnlChart);
+      }})
+      .catch(err => {{
+        realPnlData = null;
+        const d = document.getElementById('real-pnl-desc');
+        if (d) d.textContent = '⚠ ' + err;
+        drawRealPnlChart();
+      }});
+  }}
+
+  function renderRealPnlStats(data) {{
+    const stats = document.getElementById('real-pnl-stats');
+    if (!stats) return;
+    const pts = data.points || [];
+    const fmt = v => 'Rs. ' + Math.abs(v).toLocaleString('en-IN', {{minimumFractionDigits: 2}});
+    const sign = v => (v >= 0 ? '+' : '−') + fmt(v).slice(3);
+    const pnlClass = (data.period_total || 0) >= 0 ? 'pnl-positive' : 'pnl-negative';
+    stats.innerHTML =
+      '<span class="s-item"><span class="s-lbl">View</span><strong>' + String(data.view || '').toUpperCase() + '</strong></span>' +
+      '<span class="s-item"><span class="s-lbl">Points</span><strong>' + pts.length + '</strong></span>' +
+      '<span class="s-item"><span class="s-lbl">' + (data.mode === 'scrip' ? 'Contracts' : 'Realized Trades') + '</span><strong>' + (data.mode === 'scrip' ? (data.contracts || pts.length) : (data.trades || 0)) + '</strong></span>' +
+      '<span class="s-item"><span class="s-lbl">Period P&L</span><strong class="' + pnlClass + '" style="font-size:16px;">' + sign(data.period_total || 0) + '</strong></span>' +
+      statementItem(data.statement);
+  }}
+
+  function statementItem(stmt) {{
+    if (!stmt || stmt.error) return '';
+    const net = stmt.net_pnl;
+    if (net === undefined) return '';
+    const cls = net >= 0 ? 'pnl-positive' : 'pnl-negative';
+    const fmt = v => 'Rs. ' + Math.abs(v).toLocaleString('en-IN', {{minimumFractionDigits: 2}});
+    const sign = v => (v >= 0 ? '+' : '−') + fmt(v).slice(3);
+    const charges = (stmt.brokerage || 0) + (stmt.gst || 0) + (stmt.turnover_tax || 0) +
+      (stmt.sebi_charges || 0) + (stmt.stamp_duty || 0) + (stmt.stt || 0) +
+      (stmt.other_charges || 0) + (stmt.ipft_charges || 0);
+    return '<span class="s-item" title="Angel P&L statement (incl. charges): gross ' +
+      sign(stmt.gross_pnl || 0) + ', charges ' + fmt(charges) + '">' +
+      '<span class="s-lbl">FY Net (Statement)</span><strong class="' + cls +
+      '" style="font-size:16px;">' + sign(net) + '</strong></span>';
+  }}
+
+  function drawRealPnlChart() {{
+    const canvas = document.getElementById('real-pnl-canvas');
+    if (!canvas) return;
+    const rect = canvas.getBoundingClientRect();
+    if (!rect.width || !rect.height) return;
+    const dpr = window.devicePixelRatio || 1;
+    canvas.width = rect.width * dpr; canvas.height = rect.height * dpr;
+    const ctx = canvas.getContext('2d'); ctx.scale(dpr, dpr);
+    const w = rect.width, h = rect.height;
+    ctx.clearRect(0, 0, w, h);
+    const pts = (realPnlData && realPnlData.points) || [];
+    realPnlChartGeom = null;
+    if (!pts.length) {{
+      ctx.fillStyle = '#94a3b8'; ctx.font = '14px system-ui'; ctx.textAlign = 'center';
+      ctx.fillText(realPnlData ? 'No trades in this period' : 'No data', w / 2, h / 2);
+      return;
+    }}
+    const rawValues = pts.map(p => Number(p.pnl) || 0);
+    const values = rawValues.map((_, i) => rawValues.slice(0, i + 1).reduce((a, b) => a + b, 0));
+    let minY = Math.min(0, ...values), maxY = Math.max(0, ...values);
+    const padding = (maxY - minY) * 0.15 || 1; minY -= padding; maxY += padding;
+    const pad = {{ left: 76, right: 20, top: 24, bottom: 54 }};
+    const plotW = w - pad.left - pad.right, plotH = h - pad.top - pad.bottom;
+    const n = pts.length;
+    const x = i => pad.left + (n === 1 ? plotW / 2 : i * plotW / (n - 1));
+    const y = v => pad.top + (maxY - v) * plotH / (maxY - minY);
+    ctx.font = '10px system-ui'; ctx.textAlign = 'right';
+    for (let i = 0; i <= 4; i++) {{
+      const value = maxY - i * (maxY - minY) / 4, yy = y(value);
+      ctx.strokeStyle = Math.abs(value) < 1e-9 ? '#94a3b8' : '#334155';
+      ctx.lineWidth = Math.abs(value) < 1e-9 ? 1.5 : 1;
+      ctx.beginPath(); ctx.moveTo(pad.left, yy); ctx.lineTo(w - pad.right, yy); ctx.stroke();
+      ctx.fillStyle = '#94a3b8';
+      ctx.fillText(value.toLocaleString('en-IN', {{maximumFractionDigits: 0}}), pad.left - 8, yy + 3);
+    }}
+    const zeroY = y(0);
+    ctx.strokeStyle = '#cbd5e1'; ctx.lineWidth = 1.5;
+    ctx.beginPath(); ctx.moveTo(pad.left, zeroY); ctx.lineTo(w - pad.right, zeroY); ctx.stroke();
+    ctx.fillStyle = '#94a3b8'; ctx.fillText('0', pad.left - 8, zeroY + 3);
+    // Daily P&L line — segment colored by sign.
+    for (let i = 1; i < n; i++) {{
+      ctx.strokeStyle = values[i] >= 0 ? '#16a34a' : '#dc2626';
+      ctx.lineWidth = 2;
+      ctx.beginPath(); ctx.moveTo(x(i - 1), y(values[i - 1])); ctx.lineTo(x(i), y(values[i])); ctx.stroke();
+    }}
+    pts.forEach((p, i) => {{
+      ctx.fillStyle = values[i] >= 0 ? '#16a34a' : '#dc2626';
+      ctx.beginPath(); ctx.arc(x(i), y(values[i]), 3, 0, Math.PI * 2); ctx.fill();
+    }});
+    ctx.textAlign = 'center'; ctx.fillStyle = '#94a3b8';
+    const tickCount = Math.min(10, n);
+    for (let i = 0; i < tickCount; i++) {{
+      const idx = Math.round(i * (n - 1) / Math.max(1, tickCount - 1));
+      ctx.fillText(String(pts[idx].label), x(idx), h - pad.bottom + 18);
+    }}
+    // Period total label at top-left
+    const cum = rawValues.reduce((a, b) => a + b, 0);
+    ctx.textAlign = 'left'; ctx.fillStyle = cum >= 0 ? '#16a34a' : '#dc2626';
+    ctx.font = 'bold 12px system-ui';
+    ctx.fillText('Period Total: Rs. ' + cum.toLocaleString('en-IN', {{maximumFractionDigits: 2}}), pad.left + 8, pad.top + 4);
+    realPnlChartGeom = {{ pts, rawValues, values, x, y, n }};
+  }}
+
   function switchTab(btn) {{
     document.querySelectorAll('.tab-btn').forEach(b => b.classList.remove('active'));
     document.querySelectorAll('.tab-pane').forEach(p => p.classList.remove('show'));
@@ -2959,24 +4482,21 @@ def build_page(selected_date: str = None, selected_slot: str = SLOT_ALL,
   }}
 
   function openDayBreakoutSummary(instrument) {{
-    let modalId = 'daybreakout-summary-modal-bn';
-    if (instrument === 'SENSEX') modalId = 'daybreakout-summary-modal-sx';
-    else if (instrument === 'COMBINATION') modalId = 'daybreakout-summary-modal-comb';
-    const modal = document.getElementById(modalId);
-    if (modal) modal.classList.add('show');
+    const modal = document.getElementById('daybreakout-summary-modal');
+    if (modal) {{
+      modal.classList.add('show');
+      activateInstrView(modal.querySelector('.instr-switch-wrap'), instrument || 'COMBINATION');
+    }}
     requestAnimationFrame(() => syncModalTableScrollbars(modal));
     document.body.style.overflow = 'hidden';
     const url = new URL(window.location.href);
     url.searchParams.set('tab', 'daybreakout');
-    url.searchParams.set('instrument', instrument);
+    url.searchParams.set('instrument', instrument || 'COMBINATION');
     history.replaceState(null, '', url.toString());
   }}
 
-  function closeDayBreakoutSummary(instrument) {{
-    let modalId = 'daybreakout-summary-modal-bn';
-    if (instrument === 'SENSEX') modalId = 'daybreakout-summary-modal-sx';
-    else if (instrument === 'COMBINATION') modalId = 'daybreakout-summary-modal-comb';
-    const modal = document.getElementById(modalId);
+  function closeDayBreakoutSummary() {{
+    const modal = document.getElementById('daybreakout-summary-modal');
     if (modal) modal.classList.remove('show');
     document.body.style.overflow = '';
     const url = new URL(window.location.href);
@@ -2985,16 +4505,16 @@ def build_page(selected_date: str = None, selected_slot: str = SLOT_ALL,
     history.replaceState(null, '', url.toString());
   }}
 
-  function closeDayBreakoutSummaryOnBackdrop(event, instrument) {{
-    let modalId = 'daybreakout-summary-modal-bn';
-    if (instrument === 'SENSEX') modalId = 'daybreakout-summary-modal-sx';
-    else if (instrument === 'COMBINATION') modalId = 'daybreakout-summary-modal-comb';
-    if (event.target.id === modalId) closeDayBreakoutSummary(instrument);
+  function closeDayBreakoutSummaryOnBackdrop(event) {{
+    if (event.target.id === 'daybreakout-summary-modal') closeDayBreakoutSummary();
   }}
 
   function open3LegSummary() {{
     const modal = document.getElementById('threeleg-summary-modal');
-    if (modal) modal.classList.add('show');
+    if (modal) {{
+      modal.classList.add('show');
+      activateInstrView(modal.querySelector('.instr-switch-wrap'), 'BANKNIFTY');
+    }}
     requestAnimationFrame(() => syncModalTableScrollbars(modal));
     document.body.style.overflow = 'hidden';
     const url = new URL(window.location.href);
@@ -3013,6 +4533,58 @@ def build_page(selected_date: str = None, selected_slot: str = SLOT_ALL,
 
   function close3LegSummaryOnBackdrop(event) {{
     if (event.target.id === 'threeleg-summary-modal') close3LegSummary();
+  }}
+
+  function openPatternSummary() {{
+    const modal = document.getElementById('pattern-summary-modal');
+    if (modal) {{
+      modal.classList.add('show');
+      activateInstrView(modal.querySelector('.instr-switch-wrap'), 'BANKNIFTY');
+    }}
+    requestAnimationFrame(() => syncModalTableScrollbars(modal));
+    document.body.style.overflow = 'hidden';
+    const url = new URL(window.location.href);
+    url.searchParams.set('tab', 'pattern');
+    history.replaceState(null, '', url.toString());
+  }}
+
+  function closePatternSummary() {{
+    const modal = document.getElementById('pattern-summary-modal');
+    if (modal) modal.classList.remove('show');
+    document.body.style.overflow = '';
+    const url = new URL(window.location.href);
+    url.searchParams.delete('tab');
+    history.replaceState(null, '', url.toString());
+  }}
+
+  function closePatternSummaryOnBackdrop(event) {{
+    if (event.target.id === 'pattern-summary-modal') closePatternSummary();
+  }}
+
+  function activateInstrView(wrap, instrument) {{
+    if (!wrap) return;
+    const target = instrument || 'COMBINATION';
+    wrap.querySelectorAll('.instr-switch-btn').forEach(b => {{
+      const isActive = b.getAttribute('data-instr') === target;
+      b.classList.toggle('active', isActive);
+      b.setAttribute('aria-selected', isActive ? 'true' : 'false');
+    }});
+    wrap.querySelectorAll('.instr-switch-pane').forEach(pane => {{
+      pane.style.display = pane.getAttribute('data-instr-pane') === target ? '' : 'none';
+    }});
+    requestAnimationFrame(() => {{
+      syncModalTableScrollbars(wrap.closest('.modal-overlay') || wrap);
+      wrap.querySelectorAll('.table-wrap').forEach(w => {{
+        const top = w.previousElementSibling;
+        if (top && top.firstElementChild) {{
+          top.firstElementChild.style.width = w.scrollWidth + 'px';
+        }}
+      }});
+    }});
+  }}
+
+  function switchInstrView(btn, instrument) {{
+    activateInstrView(btn.closest('.instr-switch-wrap'), instrument);
   }}
 
   function openDualBacktestSummary() {{
@@ -3042,9 +4614,7 @@ def build_page(selected_date: str = None, selected_slot: str = SLOT_ALL,
     if (e.key === 'Escape') {{
       closeTradesSummary('BANKNIFTY');
       closeTradesSummary('SENSEX');
-      closeDayBreakoutSummary('NIFTY');
-      closeDayBreakoutSummary('SENSEX');
-      closeDayBreakoutSummary('COMBINATION');
+      closeDayBreakoutSummary();
       close3LegSummary();
       closeDualBacktestSummary();
       closeStrategyPnlGraph();
@@ -3085,6 +4655,8 @@ def build_page(selected_date: str = None, selected_slot: str = SLOT_ALL,
       openDayBreakoutSummary(params.get('instrument') || 'NIFTY');
     }} else if (params.get('tab') === 'threeleg') {{
       open3LegSummary();
+    }} else if (params.get('tab') === 'pattern') {{
+      openPatternSummary();
     }} else if (params.get('tab') === 'dual' || params.get('tab') === 'dual-backtest') {{
       openDualBacktestSummary();
     }} else if (params.get('tab') === 'strategy-pnl') {{
@@ -3249,6 +4821,501 @@ def build_dual_mode_comparison(instrument: str = "NIFTY", for_date: str = None) 
     return summary + table_html, total_trades, total_pnl
 
 
+# ============================================================
+# REAL P&L (Angel One tradebook -> daily realized P&L per FY)
+# ============================================================
+
+REAL_PNL_XLSX = DATA_DIR / "ProfitLoss_Statement_A50994151.xlsx"
+TRADEBOOK_SUFFIXES = (".xlsx", ".xlsm", ".csv")
+TRADEBOOK_NAME_HINTS = ("tradebook", "trade_book", "orderbook", "order_book",
+                        "trade", "book", "fills")
+
+
+def read_pnl_statement_summary() -> dict:
+    """FY totals from the Angel P&L statement workbook (scrip-wise, no dates).
+
+    Returns gross/net P&L and the charge breakup plus per-scrip rows. Returns
+    ``{"error": ...}`` when openpyxl or the file is unavailable.
+    """
+    try:
+        import openpyxl
+    except ImportError:
+        return {"error": "openpyxl not installed"}
+    if not REAL_PNL_XLSX.is_file():
+        return {"error": f"{REAL_PNL_XLSX.name} not found"}
+    try:
+        wb = openpyxl.load_workbook(REAL_PNL_XLSX, data_only=True)
+    except Exception as exc:
+        return {"error": f"Could not read P&L statement: {exc}"}
+
+    summary = {}
+    scrip_rows = []
+    for ws in wb.worksheets:
+        rows = list(ws.iter_rows(values_only=True))
+        # Summary block: "Label", value pairs near the top.
+        for row in rows[:30]:
+            if not row or row[0] is None:
+                continue
+            label = str(row[0]).strip()
+            if label in (
+                "Total Gross PnL", "Total Brokerage", "Total GST",
+                "Total Turnover Tax", "Total SEBI Charges", "Total Stamp Duty",
+                "Total STT", "Total Other Charges", "Total IPFT Charges",
+                "Net PnL", "Intraday Net PnL",
+            ) and len(row) > 1 and isinstance(row[1], (int, float)):
+                key = label.replace("Total ", "").replace(" ", "_").lower()
+                summary[key] = summary.get(key, 0.0) + float(row[1])
+        # Scrip table: header row starts with 'Scrip Symbol'.
+        for idx, row in enumerate(rows):
+            if row and str(row[0]).strip() == "Scrip Symbol":
+                for r in rows[idx + 1:]:
+                    if not r or r[0] is None:
+                        continue
+                    symbol = str(r[0]).strip()
+                    if symbol.lower() == "total":
+                        break
+                    try:
+                        net = float(r[15]) if len(r) > 15 and isinstance(r[15], (int, float)) else 0.0
+                    except (TypeError, ValueError):
+                        net = 0.0
+                    scrip_rows.append({"symbol": symbol, "net_pnl": round(net, 2)})
+                break
+    summary["scrips"] = sorted(scrip_rows, key=lambda s: s["net_pnl"])
+    return summary
+
+
+def _fy_key(d) -> str:
+    """Indian financial year label (Apr-Mar) for a date."""
+    return f"{d.year}-{d.year + 1}" if d.month >= 4 else f"{d.year - 1}-{d.year}"
+
+
+def _find_tradebook_file():
+    """Newest Angel tradebook/orderbook export dropped into ``data/``.
+
+    Matches .xlsx/.xlsm/.csv files whose names contain tradebook,
+    orderbook or fills. Returns None when nothing matches.
+    """
+    candidates = []
+    for hint in TRADEBOOK_NAME_HINTS:
+        candidates.extend(DATA_DIR.glob(f"*{hint}*"))
+    files = [
+        p for p in candidates
+        if p.is_file() and p.suffix.lower() in TRADEBOOK_SUFFIXES
+    ]
+    if not files:
+        return None
+    return max(files, key=lambda p: p.stat().st_mtime)
+
+
+def _read_table_rows(path: Path) -> list:
+    """Return a spreadsheet/CSV as a list of row lists."""
+    if path.suffix.lower() == ".csv":
+        text = path.read_text(encoding="utf-8-sig", errors="replace")
+        return [list(r) for r in csv.reader(text.splitlines())]
+    try:
+        import openpyxl
+    except ImportError:
+        return []
+    try:
+        wb = openpyxl.load_workbook(path, data_only=True, read_only=True)
+    except Exception:
+        return []
+    rows = []
+    for ws in wb.worksheets:
+        for row in ws.iter_rows(values_only=True):
+            rows.append(list(row))
+        rows.append([None])  # sheet separator
+    return rows
+
+
+def _norm_header(value) -> str:
+    if value is None:
+        return ""
+    return re.sub(r"[^a-z0-9]+", " ", str(value).lower()).strip()
+
+
+def _map_tradebook_header(header) -> dict:
+    """Map logical fill fields to column indexes, or None if not a header."""
+    norms = [_norm_header(c) for c in header]
+
+    def pick(must, bans=()):
+        for i, n in enumerate(norms):
+            if n and must(n) and not any(b in n for b in bans):
+                return i
+        return None
+
+    date_i = pick(lambda n: "date" in n,
+                  ("download", "from", "expiry", "time", "value"))
+    if date_i is None:
+        date_i = pick(lambda n: "date" in n)
+    time_i = pick(lambda n: "time" in n)
+    symbol_i = pick(lambda n: "symbol" in n or "contract" in n
+                    or "instrument" in n or "scrip" in n)
+    side_i = pick(
+        lambda n: ("buy" in n and "sell" in n)
+        or "transaction" in n or n in ("side", "txn", "b/s", "buy sell"),
+        ("price",),
+    )
+    qty_i = pick(lambda n: "qty" in n or "quantity" in n or "fillsize" in n,
+                 ("avg", "open", "pending"))
+    price_i = pick(lambda n: "price" in n or "rate" in n,
+                   ("order", "avg", "ltp", "trigger", "stop", "greeks"))
+    if price_i is None:
+        price_i = pick(lambda n: "price" in n or "rate" in n)
+    if None in (date_i, symbol_i, side_i, qty_i, price_i):
+        return None
+    return {"date": date_i, "time": time_i, "symbol": symbol_i,
+            "side": side_i, "qty": qty_i, "price": price_i}
+
+
+_DT_FORMATS = (
+    "%Y-%m-%d %H:%M:%S", "%d-%m-%Y %H:%M:%S", "%d/%m/%Y %H:%M:%S",
+    "%d-%m-%Y %H:%M", "%d/%m/%Y %H:%M", "%Y-%m-%d %H:%M",
+    "%d-%m-%Y", "%d/%m/%Y", "%Y-%m-%d", "%d %b %Y", "%d-%b-%Y",
+)
+_HMS_FORMATS = ("%H:%M:%S", "%H:%M", "%I:%M:%S %p", "%I:%M %p")
+
+
+def _parse_hms(value):
+    if value is None:
+        return None
+    if isinstance(value, (datetime, dt_time)):
+        return (value.hour, value.minute, value.second)
+    s = str(value).strip()
+    for fmt in _HMS_FORMATS:
+        try:
+            t = datetime.strptime(s, fmt).time()
+            return (t.hour, t.minute, t.second)
+        except ValueError:
+            continue
+    return None
+
+
+def _parse_fill_dt(date_val, time_val):
+    dt = None
+    if isinstance(date_val, datetime):
+        dt = date_val
+    elif isinstance(date_val, date):
+        dt = datetime(date_val.year, date_val.month, date_val.day)
+    elif date_val is not None:
+        s = str(date_val).strip()
+        for fmt in _DT_FORMATS:
+            try:
+                dt = datetime.strptime(s, fmt)
+                break
+            except ValueError:
+                continue
+    if dt is None:
+        return None
+    if not (dt.hour or dt.minute or dt.second):
+        t = _parse_hms(time_val)
+        if t:
+            dt = dt.replace(hour=t[0], minute=t[1], second=t[2])
+    return dt
+
+
+def _cell(row, idx):
+    return row[idx] if idx is not None and idx < len(row) else None
+
+
+def _load_tradebook_fills(path: Path) -> list:
+    """Parse a tradebook export into normalized fill dicts."""
+    rows = _read_table_rows(path)
+    header_i = None
+    mapping = None
+    for i, row in enumerate(rows[:30]):
+        if not row or all(c is None or str(c).strip() == "" for c in row):
+            continue
+        m = _map_tradebook_header(row)
+        if m:
+            header_i, mapping = i, m
+            break
+    if mapping is None:
+        return []
+    fills = []
+    for seq, row in enumerate(rows[header_i + 1:], start=header_i + 1):
+        if not row:
+            continue
+        sym_val = _cell(row, mapping["symbol"])
+        sym = str(sym_val).strip() if sym_val is not None else ""
+        side_raw = str(_cell(row, mapping["side"]) or "").strip().upper()
+        side = ("BUY" if "BUY" in side_raw or side_raw == "B"
+                else "SELL" if "SELL" in side_raw or side_raw == "S" else "")
+        try:
+            qty = float(_cell(row, mapping["qty"]) or 0)
+            px = float(_cell(row, mapping["price"]) or 0)
+        except (TypeError, ValueError):
+            continue
+        if not sym or side not in ("BUY", "SELL") or qty <= 0 or px <= 0:
+            continue
+        dt = _parse_fill_dt(_cell(row, mapping["date"]), _cell(row, mapping["time"]))
+        fills.append({
+            "dt": dt, "date": dt.date() if dt else None,
+            "symbol": sym, "side": side, "qty": qty, "px": px, "seq": seq,
+        })
+    return fills
+
+
+def _fifo_realized_events(fills: list) -> list:
+    """FIFO-match fills; return one realized-P&L event per closing fill."""
+    books = {}
+    events = []
+    for f in fills:
+        sym = f["symbol"]
+        book = books.setdefault(sym, {"long": collections.deque(), "short": collections.deque()})
+        qty, px, side = f["qty"], f["px"], f["side"]
+        realized = 0.0
+        matched = 0.0
+        if side == "BUY":
+            while qty > 1e-9 and book["short"]:
+                s_qty, s_px = book["short"][0]
+                m = min(qty, s_qty)
+                realized += (s_px - px) * m
+                matched += m
+                qty -= m
+                s_qty -= m
+                if s_qty <= 1e-9:
+                    book["short"].popleft()
+                else:
+                    book["short"][0] = (s_qty, s_px)
+            if qty > 1e-9:
+                book["long"].append((qty, px))
+        else:
+            while qty > 1e-9 and book["long"]:
+                l_qty, l_px = book["long"][0]
+                m = min(qty, l_qty)
+                realized += (px - l_px) * m
+                matched += m
+                qty -= m
+                l_qty -= m
+                if l_qty <= 1e-9:
+                    book["long"].popleft()
+                else:
+                    book["long"][0] = (l_qty, l_px)
+            if qty > 1e-9:
+                book["short"].append((qty, px))
+        if matched > 1e-9:
+            events.append({
+                "dt": f["dt"], "date": f["date"], "symbol": sym,
+                "pnl": realized, "qty": matched, "seq": f["seq"],
+            })
+    events.sort(key=lambda e: (e["date"] or date.min, e["seq"]))
+    return events
+
+
+REAL_PNL_VIEWS = ("daily", "weekly", "monthly", "yearly")
+
+
+def _scrip_expiry_points(events: list, view: str) -> list:
+    """P&L points grouped by contract expiry date (statement has no trade
+    dates or times, so expiry is the only time axis available).
+
+    yearly  -> per expiry-month across the whole file
+    monthly -> per expiry-day within the latest expiry month
+    weekly  -> per expiry-day within the latest expiry week
+    daily   -> per-contract on the latest expiry day (no intraday data)
+    """
+    dated = [e for e in events if e.get("date")]
+    if not dated:
+        return []
+    latest = max(e["date"] for e in dated)
+
+    if view == "daily":
+        pts = [e for e in dated if e["date"] == latest]
+        return [
+            {"label": _short_scrip_label(e["symbol"]), "pnl": round(e["pnl"], 2),
+             "symbol": e["symbol"]}
+            for e in pts
+        ]
+
+    day_pnl, day_n = {}, {}
+    for e in dated:
+        day_pnl[e["date"]] = day_pnl.get(e["date"], 0.0) + e["pnl"]
+        day_n[e["date"]] = day_n.get(e["date"], 0) + 1
+
+    if view == "yearly":
+        months = {}
+        for d, p in day_pnl.items():
+            slot = months.setdefault((d.year, d.month),
+                                     {"pnl": 0.0, "days": 0, "n": 0, "start": d})
+            slot["pnl"] += p
+            slot["days"] += 1
+            slot["n"] += day_n[d]
+            if d < slot["start"]:
+                slot["start"] = d
+        ordered = sorted(months.items(), key=lambda kv: kv[1]["start"])
+        return [
+            {"label": v["start"].strftime("%b %Y"), "pnl": round(v["pnl"], 2),
+             "fills": v["n"], "days": v["days"]}
+            for _, v in ordered
+        ]
+
+    if view == "monthly":
+        days = sorted(d for d in day_pnl
+                      if (d.year, d.month) == (latest.year, latest.month))
+    else:  # weekly
+        lw = latest.isocalendar()[:2]
+        days = sorted(d for d in day_pnl if d.isocalendar()[:2] == lw)
+    return [
+        {"label": d.strftime("%d %b"), "pnl": round(day_pnl[d], 2),
+         "fills": day_n[d]}
+        for d in days
+    ]
+
+
+_MONTH_NAME_TO_NUM = {
+    "jan": 1, "feb": 2, "mar": 3, "apr": 4, "may": 5, "jun": 6,
+    "jul": 7, "aug": 8, "sep": 9, "oct": 10, "nov": 11, "dec": 12,
+}
+_SCRIP_EXPIRY_RE = re.compile(
+    r"(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\s+(\d{1,2})\s+(\d{4})",
+    re.IGNORECASE,
+)
+
+
+def _scrip_expiry_date(symbol: str):
+    """Contract expiry date parsed from a statement scrip symbol, or None."""
+    m = _SCRIP_EXPIRY_RE.search(str(symbol))
+    if not m:
+        return None
+    mon = _MONTH_NAME_TO_NUM.get(m.group(1).lower()[:3])
+    if not mon:
+        return None
+    try:
+        return date(int(m.group(3)), mon, int(m.group(2)))
+    except ValueError:
+        return None
+
+
+def _short_scrip_label(symbol: str) -> str:
+    """Compact x-axis label for a statement scrip symbol."""
+    s = re.sub(r"\s*\(BT\)\s*$", "", str(symbol)).strip()
+    m = re.search(r"([A-Z&]+)\s+[A-Z][a-z]{2}\s+\d{1,2}\s+\d{4}\s+([\d.]+)\s+(CE|PE)\s*$", s)
+    if m:
+        underlying = m.group(1).split()[-1]
+        return f"{underlying} {m.group(2).rstrip('0').rstrip('.')} {m.group(3)}"
+    m = re.search(r"([\d.]+)\s+(CE|PE)\s*$", s)
+    if m:
+        return f"{m.group(1).rstrip('0').rstrip('.')} {m.group(2)}"
+    return s[:18]
+
+
+def _real_pnl_points(events: list, view: str) -> list:
+    """Build chart points for the requested period view (tradebook fills).
+
+    yearly  -> per-month P&L across the whole file
+    monthly -> per-day P&L within the latest month
+    weekly  -> per-day P&L within the latest ISO week
+    daily   -> per-hour realized P&L on the latest trading day
+    """
+    dated = [e for e in events if e["date"]]
+    if not dated:
+        return []
+    latest = max(e["date"] for e in dated)
+
+    if view == "daily":
+        hrs = {}
+        for e in dated:
+            if e["date"] != latest:
+                continue
+            h = e["dt"].hour if e["dt"] else 0
+            slot = hrs.setdefault(h, {"pnl": 0.0, "n": 0})
+            slot["pnl"] += e["pnl"]
+            slot["n"] += 1
+        return [
+            {"label": f"{h:02d}:00", "pnl": round(v["pnl"], 2), "fills": v["n"]}
+            for h, v in sorted(hrs.items())
+        ]
+
+    day_pnl, day_events = {}, {}
+    for e in dated:
+        day_pnl[e["date"]] = day_pnl.get(e["date"], 0.0) + e["pnl"]
+        day_events[e["date"]] = day_events.get(e["date"], 0) + 1
+
+    if view == "yearly":
+        months = {}
+        for d, p in day_pnl.items():
+            slot = months.setdefault((d.year, d.month),
+                                     {"pnl": 0.0, "days": 0, "events": 0, "start": d})
+            slot["pnl"] += p
+            slot["days"] += 1
+            slot["events"] += day_events[d]
+            if d < slot["start"]:
+                slot["start"] = d
+        ordered = sorted(months.items(), key=lambda kv: kv[1]["start"])
+        return [
+            {"label": v["start"].strftime("%b %Y"), "pnl": round(v["pnl"], 2),
+             "fills": v["events"], "days": v["days"]}
+            for _, v in ordered
+        ]
+
+    if view == "monthly":
+        days = sorted(d for d in day_pnl
+                      if (d.year, d.month) == (latest.year, latest.month))
+    else:  # weekly
+        lw = latest.isocalendar()[:2]
+        days = sorted(d for d in day_pnl if d.isocalendar()[:2] == lw)
+    return [
+        {"label": d.strftime("%d %b"), "pnl": round(day_pnl[d], 2),
+         "fills": day_events[d]}
+        for d in days
+    ]
+
+
+def real_pnl_report(view: str = "daily") -> dict:
+    """Build the Real P&L report from the Angel tradebook export file."""
+    view = view if view in REAL_PNL_VIEWS else "daily"
+    stmt = read_pnl_statement_summary()
+    path = _find_tradebook_file()
+    if path is None:
+        # Fall back to the P&L statement workbook: it has no trade dates,
+        # so P&L is grouped by contract expiry date (the only date in it).
+        scrips = stmt.get("scrips") or []
+        events = []
+        for i, s in enumerate(scrips):
+            exp = _scrip_expiry_date(s["symbol"])
+            if exp:
+                events.append({"date": exp, "pnl": s["net_pnl"],
+                               "symbol": s["symbol"], "seq": i})
+        points = _scrip_expiry_points(events, view)
+        return {
+            "view": view,
+            "fy": _fy_key(max(e["date"] for e in events)) if events else None,
+            "source": REAL_PNL_XLSX.name,
+            "mode": "scrip",
+            "note": "P&L statement has no trade dates — P&L grouped by contract "
+                    "expiry date. Drop an Angel tradebook report into data/ for "
+                    "trade-date views.",
+            "points": points,
+            "period_total": round(sum(p["pnl"] for p in points), 2),
+            "trades": 0,
+            "fills": 0,
+            "contracts": len(scrips),
+            "statement": stmt,
+        }
+    fills = _load_tradebook_fills(path)
+    if not fills:
+        return {
+            "error": f"Could not find a tradebook table in {path.name} — "
+                     "expected columns like date, symbol, buy/sell, qty, price.",
+            "view": view, "statement": stmt,
+        }
+    events = _fifo_realized_events(fills)
+    points = _real_pnl_points(events, view)
+    dated = [e for e in events if e["date"]]
+    latest = max(e["date"] for e in dated) if dated else None
+    return {
+        "view": view,
+        "fy": _fy_key(latest) if latest else None,
+        "source": path.name,
+        "points": points,
+        "period_total": round(sum(p["pnl"] for p in points), 2),
+        "trades": len(events),
+        "fills": len(fills),
+        "statement": stmt,
+    }
+
+
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, fmt, *args):
         path = args[0].split(" ")[1] if " " in args[0] else args[0]
@@ -3293,6 +5360,19 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_header("Content-Type", "text/plain")
                 self.end_headers()
                 self.wfile.write(b"No 30-min data found for requested date/instrument.")
+            return
+
+        # ── API: Real P&L (Angel tradebook file, per period) ──────
+        if parsed.path == "/api/real-pnl":
+            view = (params.get("view", ["daily"])[0] or "daily").lower()
+            result = real_pnl_report(view)
+            body = json.dumps(result, ensure_ascii=False).encode("utf-8")
+            self.send_response(200 if "error" not in result else 502)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(body)
             return
 
         selected_date       = params.get("date",       [None])[0]

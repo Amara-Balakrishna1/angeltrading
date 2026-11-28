@@ -104,11 +104,15 @@ function drawPnlChartCore(s, svgId, pillsId, isExpanded) {
     
     let out = '';
     
-    // Draw Y-axis grid
-    for (let i = 0; i <= 4; i++) {
-        const v = lo + (hi - lo) * i / 4;
+    // Draw Y-axis grid with fixed 200,000 interval
+    const tickInterval = 200000;
+    const tickStart = Math.floor(lo / tickInterval) * tickInterval;
+    const tickEnd = Math.ceil(hi / tickInterval) * tickInterval;
+    for (let v = tickStart; v <= tickEnd; v += tickInterval) {
         const y = Y(v);
-        out += `<line x1="${padL}" x2="${W - padR}" y1="${y}" y2="${y}" stroke="#26334c" stroke-dasharray="3 3"/><text x="${padL - 8}" y="${y + 4}" fill="#94a3b8" font-size="${isExpanded ? 11 : 10}" text-anchor="end">Rs. ${fmt(v)}</text>`;
+        if (y >= padT && y <= bottom) {
+            out += `<line x1="${padL}" x2="${W - padR}" y1="${y}" y2="${y}" stroke="#26334c" stroke-dasharray="3 3"/><text x="${padL - 8}" y="${y + 4}" fill="#94a3b8" font-size="${isExpanded ? 11 : 10}" text-anchor="end">Rs. ${fmt(v)}</text>`;
+        }
     }
     
     // Draw zero line

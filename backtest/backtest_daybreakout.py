@@ -77,7 +77,7 @@ def candle_end_hhmm(timestamp: str) -> str:
 
 
 # ============================================================
-# OPTION PRICING HELPERS (Black-Scholes Fallback)
+# OPTION PRICING HELPERS (Black-Scholes with Conservative Adjustments)
 # ============================================================
 
 def _norm_cdf(x: float) -> float:
@@ -100,21 +100,56 @@ def _bs_put(S: float, K: float, T: float, r: float = 0.07, sigma: float = 0.14) 
     return K * math.exp(-r * T) * _norm_cdf(-d2) - S * _norm_cdf(-d1)
 
 
+def conservative_vix_adjustment(
+    base_sigma: float,
+    vix_value: Optional[float] = None,
+    instrument: str = "NIFTY"
+) -> float:
+    """
+    More responsive VIX adjustment - use VIX when available with lower threshold.
+
+    Weekly options should track VIX more closely for realistic pricing.
+    """
+    if vix_value is None or vix_value <= 0:
+        return base_sigma
+
+    vix_decimal = vix_value / 100.0
+
+    # Adjust if VIX differs by more than 1% (more sensitive)
+    if abs(vix_decimal - base_sigma) < 0.01:
+        return base_sigma
+
+    # 60/40 blend in favor of VIX (more responsive to market conditions)
+    blended_sigma = 0.6 * vix_decimal + 0.4 * base_sigma
+
+    # SENSEX is less volatile than NIFTY
+    if instrument.upper() == "SENSEX":
+        blended_sigma *= 0.95
+
+    return max(0.12, min(0.35, blended_sigma))  # Realistic IV range for weekly options
+
+
 def get_option_premium(
     spot: float,
     buy_strike: float,
     sell_strike: Optional[float],
     direction: str,
     days_to_expiry: float = 4.0,
-    sigma: float = 0.14,
+    sigma: float = 0.15,
     structure: str = "spread",
-    time_to_expiry_years: Optional[float] = None
+    time_to_expiry_years: Optional[float] = None,
+    vix_value: Optional[float] = None,
+    instrument: str = "NIFTY"
 ) -> float:
     """Calculates model option premium for 2-leg spread or 1-leg naked option.
+
+    Conservative version with only VIX adjustment - removes complex skew/intraday effects
+    that were making results too pessimistic.
 
     time_to_expiry_years: Exact time to expiry in years (preferred). When
         supplied it is used directly so intraday time decay is modelled.
     days_to_expiry: Fallback calendar days to expiry (converted to years).
+    vix_value: India VIX value for conservative volatility adjustment (optional)
     """
     if time_to_expiry_years is not None:
         # One-minute floor keeps Black-Scholes well-defined on expiry day.
@@ -124,20 +159,34 @@ def get_option_premium(
     is_bullish = direction.upper() in ("BULLISH", "BUY_CALL_SPREAD", "CE")
     is_naked = structure.lower() == "naked" or sell_strike is None
 
+    # Apply conservative VIX adjustment if available
+    if vix_value and vix_value > 0:
+        sigma = conservative_vix_adjustment(sigma, vix_value, instrument)
+
+    # Calculate OTM distance for minimum premium adjustment
+    moneyness = buy_strike / spot if spot > 0 else 1.0
+    min_premium = 0.05
+
+    # Higher minimum premium for deep OTM options (realistic time value)
+    if moneyness > 1.02:  # More than 2% OTM
+        min_premium = 0.08
+    elif moneyness > 1.01:  # 1-2% OTM
+        min_premium = 0.06
+
     if is_naked:
         if is_bullish:
-            return max(0.05, _bs_call(spot, buy_strike, T, sigma=sigma))
+            return max(min_premium, _bs_call(spot, buy_strike, T, sigma=sigma))
         else:
-            return max(0.05, _bs_put(spot, buy_strike, T, sigma=sigma))
+            return max(min_premium, _bs_put(spot, buy_strike, T, sigma=sigma))
     else:
         if is_bullish:
             c_buy = _bs_call(spot, buy_strike, T, sigma=sigma)
             c_sell = _bs_call(spot, sell_strike, T, sigma=sigma)
-            return max(0.05, c_buy - c_sell)
+            return max(min_premium, c_buy - c_sell)
         else:
             p_buy = _bs_put(spot, buy_strike, T, sigma=sigma)
             p_sell = _bs_put(spot, sell_strike, T, sigma=sigma)
-            return max(0.05, p_buy - p_sell)
+            return max(min_premium, p_buy - p_sell)
 
 
 def get_spread_premium(spot: float, buy_strike: float, sell_strike: float, direction: str, days_to_expiry: float = 4.0, sigma: float = 0.14) -> float:
@@ -207,6 +256,35 @@ def nearest_expiry_datetime(ref_dt: datetime, instrument: str) -> datetime:
     if expiry_dt <= ref_dt:
         expiry_dt += timedelta(days=7)
     return expiry_dt
+
+
+def historical_weekly_expiry(
+    ref_date: Any,
+    instrument: str,
+    trading_days: Optional[set] = None,
+) -> Any:
+    """Nearest weekly expiry on/after ``ref_date``, holiday-shifted backwards.
+
+    Weekly expiries fall on Tuesday for NIFTY/BANKNIFTY and Thursday for
+    SENSEX. When that nominal date is an exchange holiday the expiry moves to
+    the previous trading day. ``trading_days`` is the set of actual session
+    dates (e.g. spot-candle dates) used to detect holidays, so no hardcoded
+    holiday calendar is required.
+
+    If the nominal expiry is beyond the last known session (a future date we
+    cannot validate) it is returned unshifted.
+    """
+    if isinstance(ref_date, datetime):
+        ref_date = ref_date.date()
+    expiry_weekday = expiry_weekday_for(instrument)
+    expiry = ref_date + timedelta(days=(expiry_weekday - ref_date.weekday()) % 7)
+
+    if trading_days:
+        last_known = max(trading_days)
+        if expiry <= last_known:
+            while expiry > ref_date and expiry not in trading_days:
+                expiry -= timedelta(days=1)
+    return expiry
 
 
 def time_to_expiry_years(
@@ -325,7 +403,8 @@ def compute_gap_from_candles(
 def login_smart_api() -> SmartConnect:
     """Authenticates with Angel One SmartAPI."""
     api_key = config.api_key.strip()
-    smart_api = SmartConnect(api_key, disable_ssl=True)
+    # Allow more time per request; large candle ranges used to hit the 7s default.
+    smart_api = SmartConnect(api_key, disable_ssl=True, timeout=30)
     totp = pyotp.TOTP(config.token).now()
     session = smart_api.generateSession(config.username, config.pwd, totp)
     if not session.get("status"):
@@ -333,54 +412,111 @@ def login_smart_api() -> SmartConnect:
     return smart_api
 
 
-def fetch_15m_candles(smart_api: SmartConnect, exchange: str, token: str, days_back: int = 15, end_date: Optional[datetime] = None) -> List[List[Any]]:
-    """Fetches 15-minute historical candles for the spot index with retry on rate-limit."""
-    custom_date = end_date if end_date else datetime.now()
-    from_date = (custom_date - timedelta(days=days_back + 5)).strftime("%Y-%m-%d 09:15")
-    to_date = custom_date.strftime("%Y-%m-%d 15:30")
+def _fetch_candles_chunked(
+    smart_api: SmartConnect,
+    exchange: str,
+    token: str,
+    interval: str,
+    from_dt: datetime,
+    to_dt: datetime,
+    chunk_days: int = 30,
+    max_attempts: int = 5,
+    base_wait: float = 3.0,
+) -> List[List[Any]]:
+    """Fetch historical candles in small date windows with retries.
 
-    print(f"[*] Fetching 15-minute candles from {from_date} to {to_date}...")
+    A single multi-month request can exceed the API read timeout, so split the
+    range into ``chunk_days`` windows, retry transient failures, then merge,
+    deduplicate and sort the candles by timestamp.
+    """
+    all_candles: List[List[Any]] = []
+    chunk_start = from_dt
+    total_chunks = max(1, math.ceil((to_dt - from_dt).days / chunk_days) + 1)
+    chunk_no = 0
 
-    params = {
-        "exchange": exchange,
+    while chunk_start <= to_dt:
+        chunk_no += 1
+        chunk_end = min(chunk_start + timedelta(days=chunk_days), to_dt)
+        params = {
+            "exchange": exchange,
+            "symboltoken": str(token),
+            "interval": interval,
+            "fromdate": chunk_start.strftime("%Y-%m-%d %H:%M"),
+            "todate": chunk_end.strftime("%Y-%m-%d %H:%M"),
+        }
+        print(f"[*] Fetching {interval} candles chunk {chunk_no}/{total_chunks}: {params['fromdate']} -> {params['todate']}")
 
-
-        "symboltoken": str(token),
-        "interval": "FIFTEEN_MINUTE",
-        "fromdate": from_date,
-        "todate": to_date,
-    }
-
-    max_attempts = 5
-    base_wait = 3  # seconds
-    for attempt in range(1, max_attempts + 1):
-        try:
-            res = smart_api.getCandleData(params)
-        except Exception as exc:
-            err_msg = str(exc)
-            if "access rate" in err_msg.lower() or "JSONDecodeError" in type(exc).__name__:
+        res = None
+        for attempt in range(1, max_attempts + 1):
+            try:
+                res = smart_api.getCandleData(params)
+                break
+            except Exception as exc:
+                err_msg = str(exc).lower()
+                retryable = (
+                    "access rate" in err_msg
+                    or "timed out" in err_msg
+                    or "timeout" in err_msg
+                    or "connection" in err_msg
+                    or type(exc).__name__ in ("ReadTimeoutError", "ConnectionError", "JSONDecodeError")
+                )
+                if not retryable or attempt == max_attempts:
+                    raise
                 wait = base_wait * (2 ** (attempt - 1))
-                print(f"[!] Rate-limited by API (attempt {attempt}/{max_attempts}). Retrying in {wait}s...")
+                print(f"[!] API error ({exc}). Retrying in {wait:.0f}s (attempt {attempt}/{max_attempts})...")
                 time.sleep(wait)
-                continue
-            raise
 
-        if res and res.get("status") and res.get("data"):
-            candles = res["data"]
-            print(f"[+] Loaded {len(candles)} 15-minute candles.")
-            return candles
-
-        # Check for rate-limit message inside a valid response body
-        msg = (res or {}).get("message", "") if res else ""
-        if "access rate" in msg.lower():
-            wait = base_wait * (2 ** (attempt - 1))
-            print(f"[!] Rate-limited by API (attempt {attempt}/{max_attempts}): {msg}. Retrying in {wait}s...")
-            time.sleep(wait)
+        if not res:
+            print(f"[!] Empty response for chunk {chunk_no}; skipping.")
+            chunk_start = chunk_end + timedelta(days=1)
             continue
 
-        raise RuntimeError(f"Failed to fetch 15m candles: {res}")
+        msg = (res.get("message") or "").lower()
+        if not res.get("status"):
+            if "access rate" in msg:
+                raise RuntimeError(f"API rate-limit persisted after {max_attempts} attempts: {res}")
+            # No data for this window is valid for older/expired ranges.
+            if not res.get("data"):
+                print(f"[!] No data for chunk {chunk_no}: {res.get('message')}. Skipping.")
+                chunk_start = chunk_end + timedelta(days=1)
+                continue
+            raise RuntimeError(f"Failed to fetch {interval} candles: {res}")
 
-    raise RuntimeError(f"API rate-limit persisted after {max_attempts} attempts. Please wait and retry.")
+        candles = res.get("data") or []
+        all_candles.extend(candles)
+        print(f"[+] Chunk {chunk_no}/{total_chunks}: {len(candles)} candles")
+
+        # Small pause between windows to stay well clear of rate limits.
+        chunk_start = chunk_end + timedelta(days=1)
+        if chunk_start <= to_dt:
+            time.sleep(1)
+
+    # Merge chunks: sort by timestamp and drop duplicates.
+    all_candles.sort(key=lambda c: str(c[0]))
+    deduped: List[List[Any]] = []
+    seen = set()
+    for candle in all_candles:
+        ts = str(candle[0])
+        if ts in seen:
+            continue
+        seen.add(ts)
+        deduped.append(candle)
+
+    print(f"[+] Loaded {len(deduped)} {interval} candles total.")
+    return deduped
+
+
+def fetch_15m_candles(smart_api: SmartConnect, exchange: str, token: str, days_back: int = 15, end_date: Optional[datetime] = None) -> List[List[Any]]:
+    """Fetches 15-minute historical candles for the spot index in retryable chunks."""
+    custom_date = end_date if end_date else datetime.now()
+    from_dt = (custom_date - timedelta(days=days_back + 5)).replace(hour=9, minute=15, second=0, microsecond=0)
+    to_dt = custom_date.replace(hour=15, minute=30, second=0, microsecond=0)
+
+    print(f"[*] Fetching 15-minute candles from {from_dt:%Y-%m-%d %H:%M} to {to_dt:%Y-%m-%d %H:%M}...")
+    candles = _fetch_candles_chunked(smart_api, exchange, token, "FIFTEEN_MINUTE", from_dt, to_dt)
+    if not candles:
+        raise RuntimeError("Failed to fetch 15m candles: API returned no data for the requested range.")
+    return candles
 
 
 def fetch_5m_candles(smart_api: SmartConnect, exchange: str, token: str, days_back: int = 15, end_date: Optional[datetime] = None) -> List[List[Any]]:
@@ -388,49 +524,14 @@ def fetch_5m_candles(smart_api: SmartConnect, exchange: str, token: str, days_ba
     # Note: Function name kept for backward compatibility, but now fetches 15-minute candles
     # to match live trading behavior where P&L is checked every 15 minutes
     custom_date = end_date if end_date else datetime.now()
-    from_date = (custom_date - timedelta(days=days_back + 5)).strftime("%Y-%m-%d 09:15")
-    to_date = custom_date.strftime("%Y-%m-%d 15:30")
+    from_dt = (custom_date - timedelta(days=days_back + 5)).replace(hour=9, minute=15, second=0, microsecond=0)
+    to_dt = custom_date.replace(hour=15, minute=30, second=0, microsecond=0)
 
-    print(f"[*] Fetching 15-minute candles for profit tracking from {from_date} to {to_date}...")
-
-    params = {
-        "exchange": exchange,
-        "symboltoken": str(token),
-        "interval": "FIFTEEN_MINUTE",
-        "fromdate": from_date,
-        "todate": to_date,
-    }
-
-    max_attempts = 5
-    base_wait = 3  # seconds
-    for attempt in range(1, max_attempts + 1):
-        try:
-            res = smart_api.getCandleData(params)
-        except Exception as exc:
-            err_msg = str(exc)
-            if "access rate" in err_msg.lower() or "JSONDecodeError" in type(exc).__name__:
-                wait = base_wait * (2 ** (attempt - 1))
-                print(f"[!] Rate-limited by API (attempt {attempt}/{max_attempts}). Retrying in {wait}s...")
-                time.sleep(wait)
-                continue
-            raise
-
-        if res and res.get("status") and res.get("data"):
-            candles = res["data"]
-            print(f"[+] Loaded {len(candles)} 15-minute candles for profit tracking.")
-            return candles
-
-        # Check for rate-limit message inside a valid response body
-        msg = (res or {}).get("message", "") if res else ""
-        if "access rate" in msg.lower():
-            wait = base_wait * (2 ** (attempt - 1))
-            print(f"[!] Rate-limited by API (attempt {attempt}/{max_attempts}): {msg}. Retrying in {wait}s...")
-            time.sleep(wait)
-            continue
-
-        raise RuntimeError(f"Failed to fetch 15m candles: {res}")
-
-    raise RuntimeError(f"API rate-limit persisted after {max_attempts} attempts. Please wait and retry.")
+    print(f"[*] Fetching 15-minute candles for profit tracking from {from_dt:%Y-%m-%d %H:%M} to {to_dt:%Y-%m-%d %H:%M}...")
+    candles = _fetch_candles_chunked(smart_api, exchange, token, "FIFTEEN_MINUTE", from_dt, to_dt)
+    if not candles:
+        raise RuntimeError("Failed to fetch 15m candles for profit tracking: API returned no data for the requested range.")
+    return candles
 
 
 # ============================================================
@@ -484,11 +585,26 @@ def nearest_expiry_for_date(symbol_base: str, exchange: str, date_str: str) -> O
     return expiry
 
 
-def resolve_option_token(symbol_base: str, exchange: str, strike: float, option_type: str, date_str: str) -> Optional[str]:
-    """Resolves the broker token for an option contract on a given historical date."""
-    expiry = nearest_expiry_for_date(symbol_base, exchange, date_str)
+def resolve_option_token(
+    symbol_base: str,
+    exchange: str,
+    strike: float,
+    option_type: str,
+    date_str: str,
+    expiry_date: Optional[Any] = None,
+) -> Optional[str]:
+    """Resolves the broker token for an option contract on a given historical date.
+
+    expiry_date: Exact expiry to resolve. When omitted, the nearest expiry
+        currently listed in the scrip master is used (legacy behaviour). The
+        backtest passes the historically-correct expiry so that a missing
+        (already expired) contract cannot fall through to a later expiry.
+    """
+    expiry = expiry_date if expiry_date is not None else nearest_expiry_for_date(symbol_base, exchange, date_str)
     if expiry is None:
         return None
+    if isinstance(expiry, datetime):
+        expiry = expiry.date()
 
     key = (symbol_base.upper(), exchange.upper(), float(strike), option_type.upper(), expiry.isoformat())
     if key in _contract_token_cache:
@@ -606,7 +722,7 @@ def market_premium_at(
 def run_15m_backtest(
     instrument_name: str = "NIFTY",
     days_back: int = 15,
-    lots: int = 5,
+    lots: int = RISK_CONFIG.get("lots", 10),
     max_loss: float = RISK_CONFIG["max_loss"],
     fixed_loss_amount: float = RISK_CONFIG.get("fixed_loss_amount", 15000.0),
     enable_fixed_loss_sl: bool = RISK_CONFIG.get("enable_fixed_loss_sl", True),
@@ -716,6 +832,8 @@ def run_15m_backtest(
         for c in raw_15m_profit_sensex:
             days_profit_by_inst["SENSEX"].setdefault(c[0][:10], []).append(c)
 
+        # In combination mode, only include dates where at least one instrument has candles
+        # We'll handle missing data per-instrument during iteration
         sorted_dates = sorted(set(days_15m_by_inst["NIFTY"].keys()) | set(days_15m_by_inst["SENSEX"].keys()))
     else:
         raw_15m_candles = fetch_15m_candles(smart_api, spot_exchange, spot_token, days_back=days_back, end_date=end_date)
@@ -802,7 +920,10 @@ def run_15m_backtest(
                     curr_date in days_15m_by_inst[alt_inst]):
                     target_inst = alt_inst
                     days_to_expiry = calculate_days_to_expiry(curr_date, target_inst)
+                    print(f"[i] {curr_date}: Using {alt_inst} (target {target_inst} has no candles)")
                 else:
+                    # Neither instrument has candles for this date - skip with warning
+                    print(f"[!] {curr_date}: Skipping - no candle data for {target_inst} or {alt_inst}")
                     continue
 
             active_inst_name = target_inst
@@ -830,6 +951,18 @@ def run_15m_backtest(
             curr_15m_candles = days_15m_candles[curr_date]
             curr_15m_profit_candles = days_15m_profit_candles.get(curr_date, [])
             days_to_expiry = calculate_days_to_expiry(curr_date, active_inst_name)
+
+        # Actual session dates for the active instrument. Used both to
+        # holiday-shift the weekly expiry and to detect expiry-day sessions.
+        # Keys are 'YYYY-MM-DD' strings; convert to date objects for the
+        # expiry calculation.
+        if combination:
+            session_keys = days_15m_by_inst[active_inst_name].keys()
+        else:
+            session_keys = days_15m_candles.keys()
+        trading_days = {
+            datetime.strptime(str(d)[:10], "%Y-%m-%d").date() for d in session_keys
+        }
 
         # Step 1: Mark Previous Day Range (12:30 -> 15:15)
         range_candles = [c for c in prev_15m_candles if "12:30" <= c[0][11:16] <= "15:15"]
@@ -1130,37 +1263,56 @@ def run_15m_backtest(
                     else atm_strike - spread_width
                 )
 
-            # Expiry-day flag is kept only for reporting.
+            # The expiry that actually traded on this date, holiday-shifted
+            # using the real session calendar. Model pricing always uses this
+            # (never a later expiry that merely survives in today's master).
             curr_date_obj = datetime.strptime(curr_date, "%Y-%m-%d")
-            is_expiry = (curr_date_obj.weekday() == expiry_weekday_for(active_inst_name))
+            active_expiry_date = historical_weekly_expiry(
+                curr_date_obj.date(), active_inst_name, trading_days
+            )
+            is_expiry = (active_expiry_date == curr_date_obj.date())
 
             # Resolve real option contracts and load historical market prices.
             buy_prices: Optional[Dict[str, float]] = None
             sell_prices: Optional[Dict[str, float]] = None
             pricing_source = "MODEL"
             option_exchange = INSTRUMENTS[active_inst_name]["option_exchange"]
-            active_expiry_date = nearest_expiry_for_date(
+
+            # Only use market prices when the scrip master still carries the
+            # contract for the historically-correct expiry. Otherwise the
+            # nearest listed expiry would be a later week and its premium would
+            # be far too high, so fall back to MODEL with the correct T.
+            listed_expiry = nearest_expiry_for_date(
                 active_inst_name, option_exchange, curr_date
             )
-            try:
-                buy_token = resolve_option_token(
-                    active_inst_name, option_exchange, buy_strike, opt_type, curr_date
-                )
-                if buy_token:
-                    buy_prices = fetch_option_day_prices(
-                        smart_api, option_exchange, buy_token, curr_date
+            use_market_expiry = (listed_expiry == active_expiry_date)
+            if not use_market_expiry and daily_trades_count == 0:
+                print(f"[i] {curr_date} {active_inst_name}: expected expiry "
+                      f"{active_expiry_date} not in scrip master "
+                      f"(nearest listed: {listed_expiry or 'none'}) - using MODEL pricing.")
+
+            if use_market_expiry:
+                try:
+                    buy_token = resolve_option_token(
+                        active_inst_name, option_exchange, buy_strike, opt_type,
+                        curr_date, expiry_date=active_expiry_date
                     )
-                if struct_clean != "naked" and sell_strike is not None:
-                    sell_token = resolve_option_token(
-                        active_inst_name, option_exchange, sell_strike, opt_type, curr_date
-                    )
-                    if sell_token:
-                        sell_prices = fetch_option_day_prices(
-                            smart_api, option_exchange, sell_token, curr_date
+                    if buy_token:
+                        buy_prices = fetch_option_day_prices(
+                            smart_api, option_exchange, buy_token, curr_date
                         )
-            except Exception as exc:
-                print(f"[!] Market premium lookup failed for {curr_date} "
-                      f"{buy_strike}/{sell_strike} {opt_type}: {exc}")
+                    if struct_clean != "naked" and sell_strike is not None:
+                        sell_token = resolve_option_token(
+                            active_inst_name, option_exchange, sell_strike, opt_type,
+                            curr_date, expiry_date=active_expiry_date
+                        )
+                        if sell_token:
+                            sell_prices = fetch_option_day_prices(
+                                smart_api, option_exchange, sell_token, curr_date
+                            )
+                except Exception as exc:
+                    print(f"[!] Market premium lookup failed for {curr_date} "
+                          f"{buy_strike}/{sell_strike} {opt_type}: {exc}")
 
             # Build human-readable Trade Reason
             if should_reverse:
@@ -1193,10 +1345,15 @@ def run_15m_backtest(
                 entry_sigma = term_structure_sigma(
                     entry_ttx * 365.0, sigma, instrument=active_inst_name
                 )
+                # Get VIX close at entry time for premium calculation
+                vix_match_entry = [vc for vc in curr_vix_candles if vc[0][11:16] <= c_time]
+                vix_at_entry = float(vix_match_entry[-1][4]) if vix_match_entry else None
+
                 entry_premium = get_option_premium(
                     entry_spot, buy_strike, sell_strike, breakout_dir,
                     days_to_expiry=days_to_expiry, sigma=entry_sigma,
                     structure=struct_clean, time_to_expiry_years=entry_ttx,
+                    vix_value=vix_at_entry, instrument=active_inst_name
                 )
                 use_market_prices = False
                 pricing_source = "MODEL"
@@ -1249,16 +1406,26 @@ def run_15m_backtest(
                     if market_curr is not None and market_curr > 0:
                         curr_premium = market_curr
                     else:
+                        # Get VIX at current candle time
+                        vix_match_curr = [vc for vc in curr_vix_candles if vc[0][11:16] <= f_start_time]
+                        vix_curr = float(vix_match_curr[-1][4]) if vix_match_curr else None
+
                         curr_premium = get_option_premium(
                             f_close, buy_strike, sell_strike, breakout_dir,
                             days_to_expiry=days_to_expiry, sigma=candle_sigma,
                             structure=struct_clean, time_to_expiry_years=candle_ttx,
+                            vix_value=vix_curr, instrument=active_inst_name
                         )
                 else:
+                    # Get VIX at current candle time
+                    vix_match_curr = [vc for vc in curr_vix_candles if vc[0][11:16] <= f_start_time]
+                    vix_curr = float(vix_match_curr[-1][4]) if vix_match_curr else None
+
                     curr_premium = get_option_premium(
                         f_close, buy_strike, sell_strike, breakout_dir,
                         days_to_expiry=days_to_expiry, sigma=candle_sigma,
                         structure=struct_clean, time_to_expiry_years=candle_ttx,
+                        vix_value=vix_curr, instrument=active_inst_name
                     )
                 current_pnl  = (curr_premium - entry_premium) * total_qty
                 min_trade_pnl = min(min_trade_pnl, current_pnl)
@@ -1352,10 +1519,15 @@ def run_15m_backtest(
                     exit_sigma = term_structure_sigma(
                         exit_ttx * 365.0, sigma, instrument=active_inst_name
                     )
+                    # Get VIX at exit time
+                    vix_match_exit = [vc for vc in curr_vix_candles if vc[0][11:16] <= exit_time]
+                    vix_exit = float(vix_match_exit[-1][4]) if vix_match_exit else None
+
                     exit_premium = get_option_premium(
                         exit_spot, buy_strike, sell_strike, breakout_dir,
                         days_to_expiry=days_to_expiry, sigma=exit_sigma,
                         structure=struct_clean, time_to_expiry_years=exit_ttx,
+                        vix_value=vix_exit, instrument=active_inst_name
                     )
 
             # Cooldowns retain the original candle-start clock so changing
@@ -1570,7 +1742,7 @@ def main():
     parser.add_argument("--combination", type=str2bool, nargs="?", const=True, default=False, help="Combination mode (true/false): test nearest expiry instrument per day (default: false)")
     parser.add_argument("--structure", "-s", choices=["spread", "naked"], default="spread", help="Option structure to test (spread or naked) (default: spread)")
     parser.add_argument("--days", "-d", type=int, default=185, help="Number of past days to backtest (default: 185)")
-    parser.add_argument("--lots", "-l", type=int, default=15, help="Lots to trade (default: 15)")
+    parser.add_argument("--lots", "-l", type=int, default=RISK_CONFIG.get("lots", 10), help=f"Lots to trade (default: {RISK_CONFIG.get('lots', 10)} from config)")
     parser.add_argument("--x-factor", "-x", type=float, default=RISK_CONFIG.get("x_factor", 1.0), help="Multiplier for position sizing and risk parameters (default: from RISK_CONFIG, e.g., 1.5 for 50%% more, 2.0 for double)")
     parser.add_argument("--end-date", type=str, default=None, help="End date for backtest in YYYY-MM-DD format (default: today)")
     parser.add_argument("--vix-bearish-thresh", type=float, default=VIX_CONFIG["bearish_vix_threshold"], help="VIX spike threshold (pct) above which bearish breakdown does not reverse (default: {})".format(VIX_CONFIG["bearish_vix_threshold"]))

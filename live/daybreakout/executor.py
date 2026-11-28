@@ -67,12 +67,195 @@ def start_order_update_stream(smart_api: SmartConnect) -> bool:
             return False
 
 
+_closing_monitor_thread: Optional[threading.Thread] = None
+_closing_monitor_lock = threading.Lock()
+
+
+def start_closing_signal_monitor(
+    smart_api: SmartConnect,
+    range_high: float,
+    range_low: float,
+    check_interval: float = 30.0,
+) -> threading.Thread:
+    """
+    Start a background thread that monitors active trades for closing signals
+    when Angel order updates are received.
+
+    Checks each active trade's market conditions against range high/low
+    and closes if a reversal/recovery signal is detected.
+    Ensures only a single monitor thread runs globally.
+    """
+    global _closing_monitor_thread
+    with _closing_monitor_lock:
+        if _closing_monitor_thread is not None and _closing_monitor_thread.is_alive():
+            logger.info("Closing signal monitor thread is already running; skipping duplicate start")
+            return _closing_monitor_thread
+
+        def _monitor():
+            logger.info("Closing signal monitor thread started")
+            while not _monitoring_state.is_stop_requested():
+                try:
+                    active_trades = _monitoring_state.get_all_trades()
+                    if not active_trades:
+                        _monitoring_state.wait_for_stop(check_interval)
+                        continue
+
+                    now_ts = time.time()
+                    for trade_id, trade in active_trades.items():
+                        try:
+                            # Do not trigger if order was rejected due to Insufficient Funds
+                            if trade.get("insufficient_funds_rejected"):
+                                continue
+
+                            # Enforce cooldown between exit attempts (minimum check_interval seconds)
+                            last_attempt = trade.get("last_exit_attempt_time", 0.0)
+                            if now_ts - last_attempt < check_interval:
+                                continue
+
+                            mode = trade.get("mode")
+                            should_close, reason = check_closing_signal_on_order_update(
+                                smart_api=smart_api,
+                                trade_id=trade_id,
+                                trade=trade,
+                                range_high=range_high,
+                                range_low=range_low,
+                                mode=mode,
+                            )
+
+                            if should_close:
+                                logger.info(f"Auto-closing trade {trade_id} due to closing signal: {reason}")
+                                close_result = close_and_record_tracked_trade(
+                                    smart_api=smart_api,
+                                    trade_id=trade_id,
+                                    trade=trade,
+                                    exit_reason="EXIT_CLOSING_SIGNAL",
+                                    mode=mode,
+                                )
+                                if close_result:
+                                    print(f"\n[+] Trade {trade_id} closed successfully due to closing signal")
+                                else:
+                                    logger.error(f"Failed to close trade {trade_id} despite closing signal")
+                        except Exception as e:
+                            logger.error(f"Error checking/closing trade {trade_id}: {e}")
+
+                except Exception as e:
+                    logger.error(f"Error in closing signal monitor loop: {e}")
+
+                _monitoring_state.wait_for_stop(check_interval)
+
+            logger.info("Closing signal monitor thread stopped")
+
+        monitor_thread = threading.Thread(
+            target=_monitor,
+            daemon=True,
+            name="Closing_Signal_Monitor"
+        )
+        monitor_thread.start()
+        _closing_monitor_thread = monitor_thread
+        return monitor_thread
+
+
 def stop_order_update_stream() -> None:
     global _order_update_stream
     with _order_update_stream_lock:
         stream, _order_update_stream = _order_update_stream, None
     if stream is not None:
         stream.close()
+
+
+def check_closing_signal_on_order_update(
+    smart_api: SmartConnect,
+    trade_id: str,
+    trade: Dict[str, Any],
+    range_high: float,
+    range_low: float,
+    mode: Optional[str] = None,
+) -> Tuple[bool, str]:
+    """
+    Check if current market conditions indicate a closing signal for an active trade.
+    Returns (should_close, reason) tuple.
+
+    Closing signals:
+    - For BULLISH trade: Spot price drops below range_low (bearish breakout in opposite direction)
+    - For BEARISH trade: Spot price rises above range_high (bullish breakout in opposite direction)
+    - Price re-enters the range after a breakout (recovery signal)
+
+    DISABLED: User requested to disable closing signals - trades will exit only at SL, profit targets, or EOD
+    """
+    # DISABLED: Closing signal feature (user requested disable)
+    return False, "Closing signal monitor DISABLED"
+
+    try:
+        if trade.get("insufficient_funds_rejected"):
+            return False, f"Trade {trade_id} exit blocked: previously rejected due to Insufficient Funds ({trade.get('insufficient_funds_msg')})"
+
+        symbol_base = trade.get("symbol_base", "")
+        if not symbol_base:
+            return False, "No symbol_base in trade"
+
+        # Get instrument configuration
+        from live.daybreakout.config import INSTRUMENTS
+        inst = INSTRUMENTS.get(symbol_base.upper())
+        if not inst:
+            return False, f"Instrument {symbol_base} not found in config"
+
+        # Get current spot price
+        spot_ltp = get_ltp(
+            smart_api,
+            inst["spot_token"],
+            inst["spot_symbol"],
+            inst["spot_exchange"],
+            timeout=5.0
+        )
+        if spot_ltp <= 0:
+            return False, "Could not fetch current spot price"
+
+        # Determine trade direction from buy_leg
+        buy_leg = trade.get("buy_leg", {})
+        sell_leg = trade.get("sell_leg", {})
+        if not buy_leg:
+            return False, "No buy_leg in trade"
+
+        buy_symbol = str(buy_leg.get("symbol", "")).upper()
+        # Determine direction from symbol (CE for BULLISH, PE for BEARISH)
+        if "CE" in buy_symbol:
+            trade_direction = "BULLISH"
+        elif "PE" in buy_symbol:
+            trade_direction = "BEARISH"
+        else:
+            return False, f"Could not determine direction from symbol {buy_symbol}"
+
+        # Check for closing signals
+        should_close = False
+        reason = ""
+
+        # BULLISH trade closing signals
+        if trade_direction == "BULLISH":
+            if spot_ltp < range_low:
+                should_close = True
+                reason = f"Closing signal: Spot {spot_ltp:.2f} dropped below range_low {range_low:.2f} (opposite BEARISH breakout)"
+            elif spot_ltp <= range_high and spot_ltp >= range_low:
+                should_close = True
+                reason = f"Closing signal: Spot {spot_ltp:.2f} re-entered range [{range_low:.2f} - {range_high:.2f}] (recovery)"
+
+        # BEARISH trade closing signals
+        elif trade_direction == "BEARISH":
+            if spot_ltp > range_high:
+                should_close = True
+                reason = f"Closing signal: Spot {spot_ltp:.2f} rose above range_high {range_high:.2f} (opposite BULLISH breakout)"
+            elif spot_ltp <= range_high and spot_ltp >= range_low:
+                should_close = True
+                reason = f"Closing signal: Spot {spot_ltp:.2f} re-entered range [{range_low:.2f} - {range_high:.2f}] (recovery)"
+
+        if should_close:
+            logger.info(f"[Order Update Check] Trade {trade_id} closing signal detected: {reason}")
+            print(f"\n[!] Closing signal for trade {trade_id}: {reason}")
+
+        return should_close, reason
+
+    except Exception as e:
+        logger.error(f"Error checking closing signal for trade {trade_id}: {e}")
+        return False, f"Error: {str(e)}"
 
 # Thread-safe monitoring state management
 def _resolve_mode(mode: Optional[str] = None) -> Optional[str]:
@@ -524,6 +707,27 @@ def reconcile_ghost_trades(
             )
             continue
 
+        # Record the trade P&L before removing from monitoring state
+        buy_item = trade.get("buy_leg")
+        sell_item = trade.get("sell_leg")
+        total_pnl = _compute_leg_pnl(buy_item, sell_item)
+        max_pnl = float(trade.get("max_pnl", 0.0))
+        trade_mode = trade.get("mode")
+
+        # Log the trade completion to CSV
+        if not trade.get("is_recovered", False):
+            try:
+                record_trade(
+                    buy_item, sell_item, total_pnl, max_pnl, "EXIT_RECONCILED",
+                    trade.get("symbol_base", "NIFTY"), trade.get("expiry", ""),
+                    trade.get("trade_start_time"), now_str,
+                    trade.get("trade_reason", ""), trade.get("structure", "SPREAD"),
+                    mode=trade_mode
+                )
+                logger.info(f"[Reconcile] Recorded trade {trade_id} P&L: Rs.{total_pnl:.2f} before removal")
+            except Exception as rec_err:
+                logger.error(f"[Reconcile] Failed to record trade {trade_id} P&L: {rec_err}")
+
         state.remove_trade(trade_id)
         purged.append(trade_id)
         logger.warning(
@@ -860,13 +1064,13 @@ def cancel_order(smart_api: SmartConnect, order_id: str, variety: str = "STOPLOS
         return False
 
     try:
-        order_params = {
-            "variety": variety,
-            "orderid": order_id,
-        }
         with smart_api_lock:
             if hasattr(smart_api, "cancelOrder"):
-                response = smart_api.cancelOrder(order_params)
+                # SmartConnect.cancelOrder(order_id, variety) takes two positional
+                # arguments. Passing a dict leaves the broker-side SL live, and a
+                # subsequent exit SELL is then treated as a fresh short sell and
+                # rejected for insufficient margin.
+                response = smart_api.cancelOrder(order_id, variety)
             else:
                 logger.warning(f"cancelOrder method not available for order {order_id}")
                 return False
@@ -997,6 +1201,149 @@ def _normalize_exchange(value: str) -> str:
     if v == "MCXFO":
         return "MCX"
     return v
+
+
+def get_trade_list(smart_api: SmartConnect) -> Optional[List[Dict[str, Any]]]:
+    """Fetch the account trade book (executed fills). Returns None when the API fails."""
+    try:
+        with smart_api_lock:
+            response = smart_api.tradeBook()
+        if not response or not isinstance(response, dict) or not response.get("status"):
+            return None
+        data = response.get("data")
+        return data if isinstance(data, list) else None
+    except Exception as e:
+        logger.warning(f"Could not fetch trade book: {e}")
+        return None
+
+
+def _book_number(row: Dict[str, Any], *names: str) -> float:
+    """Read the first positive numeric field from an order/trade-book row."""
+    for name in names:
+        value = row.get(name)
+        if value in (None, ""):
+            continue
+        try:
+            number = float(value)
+        except (TypeError, ValueError):
+            continue
+        if number > 0:
+            return number
+    return 0.0
+
+
+def _extract_filled_price(
+    rows: Optional[List[Dict[str, Any]]],
+    trading_symbol: str,
+    transaction_type: str,
+    exchange: Optional[str] = None,
+    order_id: Optional[str] = None,
+) -> Optional[float]:
+    """Weighted-average fill price for a symbol/side from order or trade-book rows."""
+    wanted_symbol = str(trading_symbol or "").upper()
+    wanted_side = str(transaction_type or "").upper()
+    wanted_exchange = _normalize_exchange(exchange) if exchange else ""
+    wanted_order = str(order_id) if order_id else ""
+    filled_status = {
+        "COMPLETE", "FILLED", "EXECUTED", "FILLED_POLL", "FILLED_WS",
+        "PARTLY FILLED", "PARTIALLY FILLED", "FILLED_POSITION_CONFIRMED",
+    }
+
+    total_qty = 0.0
+    total_value = 0.0
+    last_price: Optional[float] = None
+    for row in rows or []:
+        if _order_field(row, "tradingsymbol", "tsymbol").upper() != wanted_symbol:
+            continue
+        row_side = _order_field(row, "transactiontype", "transactionType").upper()
+        if wanted_side and row_side and row_side != wanted_side:
+            continue
+        book_exchange = _normalize_exchange(_order_field(row, "exchange"))
+        if wanted_exchange and book_exchange and book_exchange != wanted_exchange:
+            continue
+        status = _order_field(row, "orderstatus", "status").upper()
+        if status and status not in filled_status:
+            continue
+        row_order = _order_field(row, "orderid", "orderId")
+        if wanted_order and row_order and row_order != wanted_order:
+            continue
+
+        price = _book_number(
+            row, "fillprice", "fillPrice", "averageprice", "averagePrice", "avgprice", "price"
+        )
+        if price <= 0:
+            continue
+        last_price = price
+        qty = _book_number(
+            row, "fillqty", "fillQty", "filledshares", "filledquantity", "filledQuantity", "quantity"
+        )
+        if qty > 0:
+            total_qty += qty
+            total_value += price * qty
+
+    if total_qty > 0:
+        return total_value / total_qty
+    return last_price
+
+
+def fetch_filled_price(
+    smart_api: SmartConnect,
+    trading_symbol: str,
+    transaction_type: str,
+    exchange: Optional[str] = None,
+    order_id: Optional[str] = None,
+) -> Optional[float]:
+    """
+    Actual broker fill price for one side of a contract.
+
+    Used when an exit leg is already flat (for example the broker-side stop
+    loss fired first) so realised P&L is written with the real fill price
+    instead of 0.00.
+    """
+    for get_rows in (get_trade_list, get_order_list):
+        rows = get_rows(smart_api)
+        if not rows:
+            continue
+        price = _extract_filled_price(rows, trading_symbol, transaction_type, exchange, order_id)
+        if price is not None:
+            return price
+        if order_id:
+            # The order id may be missing from one of the books; retry by symbol/side.
+            price = _extract_filled_price(rows, trading_symbol, transaction_type, exchange)
+            if price is not None:
+                return price
+    return None
+
+
+def _closed_leg_side(leg: Dict[str, Any], default_side: str) -> str:
+    """Transaction side that closes a leg given how it was opened."""
+    entry_side = str(leg.get("position_side", default_side)).upper()
+    return "SELL" if entry_side == "BUY" else "BUY"
+
+
+def _resolve_leg_exit_price(
+    smart_api: SmartConnect,
+    leg: Dict[str, Any],
+    default_side: str,
+    exchange: Optional[str],
+    order_id: Optional[str] = None,
+) -> Optional[float]:
+    """Broker fill first, then LTP; prevents an unset exit price becoming zero P&L."""
+    symbol = leg.get("symbol")
+    if not symbol:
+        return None
+
+    transaction_type = _closed_leg_side(leg, default_side)
+    price = fetch_filled_price(smart_api, symbol, transaction_type, exchange, order_id)
+    if price is not None:
+        logger.info(f"Captured broker exit fill for {symbol} ({transaction_type}): Rs.{price:.2f}")
+        return price
+
+    ltp = get_ltp(smart_api, leg.get("token", ""), symbol, exchange or "NFO")
+    if ltp > 0:
+        logger.warning(f"No broker fill found for {symbol} exit; using LTP Rs.{ltp:.2f} as fallback")
+        return ltp
+    return None
 
 
 def find_pending_order(
@@ -1572,29 +1919,30 @@ def place_order_with_validation(
 
     # Retry logic for rejected orders (if enabled)
     if enable_retry and result['status'] == 'REJECTED':
-        logger.info(f"Retry logic enabled for rejected order, attempting retry...")
-        max_retry_attempts = RISK_CONFIG.get("order_retry_max_attempts", 3)
-        retry_delay = RISK_CONFIG.get("order_retry_initial_delay", 180.0)
-        retry_result = retry_order_with_backoff(
-            smart_api=smart_api,
-            trading_symbol=trading_symbol,
-            symbol_token=symbol_token,
-            transaction_type=transaction_type,
-            quantity=quantity,
-            exchange=exchange,
-            order_type=order_type,
-            product_type=product_type,
-            max_retries=max_retry_attempts,
-            initial_delay=retry_delay,
-            order_type_label=order_type_label,
-            trade_id=trade_id,
-            symbol_base=symbol_base,
-            enable_polling=enable_polling,
-        )
-        # Preserve the last attempt's actual state, including SUBMITTED,
-        # UNCONFIRMED, or PARTIALLY_FILLED; hiding it as the first rejection
-        # can lead the caller to ignore a live broker order.
-        result = retry_result
+        err_msg_lower = str(result.get('error', '')).lower()
+        if "insufficient funds" in err_msg_lower or "insufficient balance" in err_msg_lower:
+            logger.critical(f"Order rejected due to Insufficient Funds: {result.get('error')}. Skipping retry.")
+        else:
+            logger.info(f"Retry logic enabled for rejected order, attempting retry...")
+            max_retry_attempts = RISK_CONFIG.get("order_retry_max_attempts", 3)
+            retry_delay = RISK_CONFIG.get("order_retry_initial_delay", 180.0)
+            retry_result = retry_order_with_backoff(
+                smart_api=smart_api,
+                trading_symbol=trading_symbol,
+                symbol_token=symbol_token,
+                transaction_type=transaction_type,
+                quantity=quantity,
+                exchange=exchange,
+                order_type=order_type,
+                product_type=product_type,
+                max_retries=max_retry_attempts,
+                initial_delay=retry_delay,
+                order_type_label=order_type_label,
+                trade_id=trade_id,
+                symbol_base=symbol_base,
+                enable_polling=enable_polling,
+            )
+            result = retry_result
 
     # An accepted placeOrder response only means the broker received the
     # request. Do not report a fill (or start P&L monitoring) until orderBook
@@ -2001,13 +2349,13 @@ def record_trade(
         target_files = [daily_file, TRADES_FILE]
 
         buy_str = f"{buy_item.get('strike', '')} {buy_item.get('option_type', '')}".strip()
-        buy_entry = buy_item.get("entry_price", 0.0)
-        buy_exit = buy_item.get("exit_price", 0.0)
+        buy_entry = buy_item.get("entry_price") or 0.0
+        buy_exit = buy_item.get("exit_price") or 0.0
 
         if sell_item:
             sell_str = f"{sell_item.get('strike', '')} {sell_item.get('option_type', '')}".strip()
-            sell_entry = sell_item.get("entry_price", 0.0)
-            sell_exit = sell_item.get("exit_price", 0.0)
+            sell_entry = sell_item.get("entry_price") or 0.0
+            sell_exit = sell_item.get("exit_price") or 0.0
         else:
             sell_str = "N/A"
             sell_entry = 0.0
@@ -2391,13 +2739,15 @@ def retry_order_with_backoff(
             logger.info(f"[Retry {attempt+1}/{max_retries}] Order succeeded on attempt {attempt+1}")
             return result
         
-        # If validation error, don't retry (permanent error)
+        # If validation error or insufficient funds, don't retry (permanent error)
         if result['status'] in ('VALIDATION_ERROR', 'PRICE_VALIDATION_FAILED'):
             logger.warning(f"[Retry {attempt+1}/{max_retries}] Validation error, not retrying: {result.get('error')}")
             return result
         
-        # Check if error is transient (rate limit, timeout, etc.)
         error_msg = result.get('error', '').lower()
+        if 'insufficient funds' in error_msg or 'insufficient balance' in error_msg:
+            logger.critical(f"[Retry {attempt+1}/{max_retries}] Insufficient funds error, not retrying: {result.get('error')}")
+            return result
         is_transient = any(keyword in error_msg for keyword in [
             'exceeding access rate',
             'too many requests',
@@ -2619,6 +2969,31 @@ def execute_spread_atomically(
     return result
 
 
+def _cancel_pending_sl_orders_for_symbol(smart_api: SmartConnect, trading_symbol: str) -> None:
+    """Find and cancel any pending STOPLOSS orders for a given symbol to prevent margin/position lock."""
+    if not trading_symbol:
+        return
+    try:
+        orders = get_order_list(smart_api)
+        if not orders:
+            return
+        for order in orders:
+            sym = _order_field(order, "tradingsymbol", "tsymbol")
+            if str(sym).upper() != str(trading_symbol).upper():
+                continue
+            status = str(_order_field(order, "orderstatus", "status")).upper()
+            if status not in PENDING_ORDER_STATUSES:
+                continue
+            variety = str(_order_field(order, "ordervariety", "variety")).upper()
+            if "STOPLOSS" in variety or "STOP_LOSS" in variety or "SL" in variety:
+                oid = str(_order_field(order, "orderid", "orderId"))
+                logger.info(f"Cancelling pending stop-loss order {oid} ({variety}) for {trading_symbol} to free position margin")
+                cancel_order(smart_api, oid, variety="STOPLOSS")
+                time.sleep(0.3)
+    except Exception as e:
+        logger.warning(f"Error checking/cancelling pending SL orders for {trading_symbol}: {e}")
+
+
 def square_off(
     smart_api: SmartConnect,
     buy_leg: Optional[Dict[str, Any]] = None,
@@ -2690,6 +3065,10 @@ def square_off(
             position = position_by_symbol.get(sell_leg["symbol"])
             if position is None:
                 logger.info(f"SELL leg {sell_leg['symbol']} already flat; skip exit order.")
+                if sell_leg.get("exit_price") is None:
+                    exit_price = _resolve_leg_exit_price(smart_api, sell_leg, "SELL", exchange)
+                    if exit_price is not None:
+                        sell_leg["exit_price"] = exit_price
             else:
                 netqty = int(position.get("netqty", 0) or 0)
                 sell_result = place_order_with_validation(
@@ -2709,7 +3088,14 @@ def square_off(
                     logger.error(f"Failed to square off SELL leg: {sell_leg['symbol']} - {sell_result.get('error', 'Unknown error')}")
                     all_ok = False
                 else:
-                    sell_leg["exit_price"] = sell_result.get("execution_price")
+                    exit_price = sell_result.get("execution_price")
+                    if exit_price is None:
+                        exit_price = _resolve_leg_exit_price(
+                            smart_api, sell_leg, "SELL", exchange,
+                            order_id=sell_result.get("order_id"),
+                        )
+                    if exit_price is not None:
+                        sell_leg["exit_price"] = exit_price
                 sell_leg["exit_order_id"] = sell_result.get("order_id")
 
         # 2. Exit BUY leg next
@@ -2717,8 +3103,32 @@ def square_off(
             position = position_by_symbol.get(buy_leg["symbol"])
             if position is None:
                 logger.info(f"BUY leg {buy_leg['symbol']} already flat; skip exit order.")
+                if buy_leg.get("exit_price") is None:
+                    exit_price = _resolve_leg_exit_price(
+                        smart_api, buy_leg, "BUY", exchange,
+                        order_id=buy_leg.get("sl_order_id"),
+                    )
+                    if exit_price is not None:
+                        buy_leg["exit_price"] = exit_price
             else:
                 netqty = int(position.get("netqty", 0) or 0)
+                if netqty > 0:
+                    # Cancel any broker-side stop loss order before placing exit SELL order.
+                    # If an SL order is open, the broker treats another SELL order as a fresh short sell,
+                    # requiring huge margin (e.g. Rs 20L+) and rejecting with Insufficient Funds.
+                    sl_order_id = buy_leg.get("sl_order_id") or (buy_item or {}).get("sl_order_id")
+                    if not sl_order_id and trade_id:
+                        reg_trade = _monitoring_state.get_trade(trade_id)
+                        if reg_trade:
+                            sl_order_id = (reg_trade.get("buy_leg") or {}).get("sl_order_id")
+                    if sl_order_id:
+                        logger.info(f"[{trade_id or 'TRADE'}] Cancelling broker-side stop loss order {sl_order_id} before square-off")
+                        cancel_order(smart_api, sl_order_id, variety="STOPLOSS")
+                        time.sleep(0.5)
+
+                    # Also cancel any other pending STOPLOSS order for this symbol at the broker
+                    _cancel_pending_sl_orders_for_symbol(smart_api, buy_leg["symbol"])
+
                 buy_result = place_order_with_validation(
                     smart_api=smart_api,
                     trading_symbol=buy_leg["symbol"],
@@ -2733,10 +3143,36 @@ def square_off(
                     enable_polling=enable_polling
                 )
                 if not buy_result['success']:
-                    logger.error(f"Failed to square off BUY leg: {buy_leg['symbol']} - {buy_result.get('error', 'Unknown error')}")
+                    err_str = str(buy_result.get('error', 'Unknown error'))
+                    logger.error(f"Failed to square off BUY leg: {buy_leg['symbol']} - {err_str}")
                     all_ok = False
+                    if "insufficient funds" in err_str.lower():
+                        logger.critical(
+                            f"[{trade_id or 'TRADE'}] Square-off rejected due to Insufficient Funds: {err_str}. "
+                            "Marking trade to prevent automated retry flood."
+                        )
+                        print(f"\n[!] Square-off order rejected due to Insufficient Funds: {err_str}")
+                        print(f"    Automated triggers halted for this trade to prevent order flooding.")
+                        if trade_id:
+                            reg_trade = _monitoring_state.get_trade(trade_id)
+                            if reg_trade:
+                                reg_trade["insufficient_funds_rejected"] = True
+                                reg_trade["insufficient_funds_msg"] = err_str
+                                reg_trade["last_exit_attempt_time"] = time.time()
+                        if isinstance(buy_leg, dict):
+                            buy_leg["insufficient_funds_rejected"] = True
+                        if isinstance(buy_item, dict):
+                            buy_item["insufficient_funds_rejected"] = True
+                        _cancel_pending_sl_orders_for_symbol(smart_api, buy_leg["symbol"])
                 else:
-                    buy_leg["exit_price"] = buy_result.get("execution_price")
+                    exit_price = buy_result.get("execution_price")
+                    if exit_price is None:
+                        exit_price = _resolve_leg_exit_price(
+                            smart_api, buy_leg, "BUY", exchange,
+                            order_id=buy_result.get("order_id"),
+                        )
+                    if exit_price is not None:
+                        buy_leg["exit_price"] = exit_price
                 buy_leg["exit_order_id"] = buy_result.get("order_id")
 
         return all_ok
@@ -2777,11 +3213,27 @@ def close_and_record_tracked_trade(
     succeeded and the trade was removed; on failure the trade is retained for
     retry.
     """
+    if trade.get("insufficient_funds_rejected"):
+        logger.warning(
+            f"[{trade_id}] Skipping close_and_record_tracked_trade: "
+            f"exit order was previously rejected due to Insufficient Funds: {trade.get('insufficient_funds_msg')}"
+        )
+        return False
+
     buy_item = trade.get("buy_leg")
     sell_item = trade.get("sell_leg")
     symbol_base = trade.get("symbol_base", "NIFTY")
     exchange = trade.get("exchange", "NFO")
     mode = mode or trade.get("mode")
+
+    # Cancel broker-side stop loss order before square off if present
+    sl_order_id = (buy_item or {}).get("sl_order_id")
+    if sl_order_id:
+        logger.info(f"[{trade_id}] Cancelling broker-side stop loss order {sl_order_id} before closing trade")
+        cancel_order(smart_api, sl_order_id, variety="STOPLOSS")
+        time.sleep(0.5)
+
+    trade["last_exit_attempt_time"] = time.time()
 
     ok = square_off(
         smart_api,
@@ -2792,8 +3244,25 @@ def close_and_record_tracked_trade(
         mode=mode,
     )
     if not ok:
-        logger.error(f"[{trade_id}] {exit_reason} square-off incomplete/failed; retaining trade for retry")
+        if trade.get("insufficient_funds_rejected"):
+            logger.critical(f"[{trade_id}] {exit_reason} square-off failed due to Insufficient Funds; retaining trade without automated flood")
+        else:
+            logger.error(f"[{trade_id}] {exit_reason} square-off incomplete/failed; retaining trade for retry")
         return False
+
+    # Backfill exit prices for legs that were already flat at the broker (for
+    # example a stop-loss fill). Otherwise _compute_leg_pnl falls back to the
+    # entry price and the daily trade is logged with zero P&L.
+    for leg, default_side in ((buy_item, "BUY"), (sell_item, "SELL")):
+        if leg and leg.get("exit_price") is None:
+            exit_price = _resolve_leg_exit_price(smart_api, leg, default_side, exchange)
+            if exit_price is not None:
+                leg["exit_price"] = exit_price
+    if any(leg and leg.get("exit_price") is None for leg in (buy_item, sell_item)):
+        logger.error(
+            f"[{trade_id}] Exit price could not be resolved for every leg; "
+            "the recorded P&L may be incomplete"
+        )
 
     total_pnl = _compute_leg_pnl(buy_item, sell_item)
     if not trade.get("is_recovered", False):
@@ -2858,6 +3327,12 @@ def square_off_tracked_trade_eod(
     if buy_item.get("symbol") in remaining_symbols or (sell_item and sell_item.get("symbol") in remaining_symbols):
         logger.error(f"EOD close for {trade_id} left broker positions open; keeping it in monitoring state")
         return False
+
+    for leg, default_side in ((buy_item, "BUY"), (sell_item, "SELL")):
+        if leg and leg.get("exit_price") is None:
+            exit_price = _resolve_leg_exit_price(smart_api, leg, default_side, trade.get("exchange", "NFO"))
+            if exit_price is not None:
+                leg["exit_price"] = exit_price
 
     total_pnl = 0.0
     for leg, default_side in ((buy_item, "BUY"), (sell_item, "SELL")):
@@ -3016,7 +3491,8 @@ def square_off_all(smart_api: SmartConnect, symbol_base: str, is_eod: bool = Fal
                         start_time=trade_now,
                         end_time=trade_now,
                         trade_reason="EOD Market Close (3:10 PM)",
-                        structure="NAKED" if netqty > 0 else "SPREAD"
+                        structure="NAKED" if netqty > 0 else "SPREAD",
+                        mode=None,  # Legacy EOD flatten - mode cannot be determined from broker position
                     )
                 except Exception as rec_err:
                     logger.error(f"Failed to record EOD trade for {symbol}: {rec_err}")
@@ -3483,6 +3959,13 @@ def _consolidated_monitor_worker(smart_api: SmartConnect, default_check_interval
                             logger.error(f"[{trade_id}] Square off incomplete/failed. Keeping trade in monitor to retry next cycle.")
                             continue
 
+                        # Prefer the exit fills captured by square_off over the
+                        # pre-exit LTP estimate so the logged P&L matches the CSV.
+                        if buy_item.get("exit_price") is not None and (
+                            not sell_item or sell_item.get("exit_price") is not None
+                        ):
+                            total_pnl = _compute_leg_pnl(buy_item, sell_item)
+
                     trade_end_time = datetime.now().strftime("%H:%M:%S")
                     trade_mode = trade_info.get("mode")
                     # Skip CSV logging for recovered positions (they're continuations of existing trades)
@@ -3689,7 +4172,7 @@ def execute_daybreakout_spread(
     mode = mode or spread_plan.get("mode") or _resolve_mode()
     mode_tag = f" [{mode}]" if mode else ""
 
-    # Apply x-factor to risk parameters
+    # Apply x-factor to risk parameters (but NOT to lots if already scaled)
     if x_factor != 1.0:
         scaled_config = apply_x_factor(x_factor)
         max_loss = scaled_config["max_loss"]
@@ -3700,29 +4183,11 @@ def execute_daybreakout_spread(
         daily_max_loss = scaled_config["daily_max_loss"]
         fixed_loss_amount = scaled_config["fixed_loss_amount"]
         
-        # Scale the plan and each executable leg. The leg dictionaries are
-        # separate objects, so scaling only the plan summary leaves the order
-        # quantity at its unscaled value.
-        base_lots = int(spread_plan.get("lots", 0))
-        scaled_lots = max(1, int(base_lots * x_factor))
-        spread_plan["lots"] = scaled_lots
-        spread_plan["quantity"] = int(spread_plan.get("quantity", 0) * x_factor)
-        for leg_key in ("buy_leg", "sell_leg"):
-            leg = spread_plan.get(leg_key)
-            if not leg:
-                continue
-            leg_base_lots = int(leg.get("lots", base_lots))
-            leg_scaled_lots = max(1, int(leg_base_lots * x_factor))
-            leg["lots"] = leg_scaled_lots
-            lot_size = int(leg.get("lot_size", spread_plan.get("lot_size", 0)) or 0)
-            if lot_size > 0:
-                leg["quantity"] = leg_scaled_lots * lot_size
-            else:
-                leg["quantity"] = int(leg.get("quantity", 0) * x_factor)
-        
-        print(f"[*] X-Factor Applied: {x_factor}x (Base values scaled)")
+        # NOTE: Lots are now scaled by main_dual.py before calling this function
+        # So we DON'T scale lots again - just scale risk parameters
+        print(f"[*] X-Factor Applied: {x_factor}x (Risk parameters scaled)")
         print(f"    Scaled Max Loss: Rs.{max_loss:.0f} | Scaled Max Profit: Rs.{max_profit:.0f}")
-        print(f"    Scaled Lots: {spread_plan['lots']} (Base: {base_lots})")
+        print(f"    Scaled Lots: {spread_plan['lots']}")
     else:
         daily_max_profit = RISK_CONFIG.get("daily_max_profit", 25000.0)
         daily_max_loss = RISK_CONFIG["daily_max_loss"]
