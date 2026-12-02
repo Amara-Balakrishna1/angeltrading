@@ -10,6 +10,8 @@ Signal (evaluated only when a 5-minute spot candle closes):
   Bearish (PE): mirror image on red candles closing below the prior low.
 
 Trade: single ATM option leg (CE on bullish, PE on bearish).
+BANKNIFTY/SENSEX entries also require the signal close beyond the prior high/low
+(BANKNIFTY: 10m, SENSEX: 25m).
 Risk: same values as the day-breakout strategy (live/daybreakout/config.py
 RISK_CONFIG) — broker-style fixed-loss SL trigger, trailing profit,
 max profit, daily loss/profit limits, max trades, cooldowns, max hold,
@@ -60,67 +62,16 @@ from backtest.backtest_3leg_banknifty import (
     BLACK_SCHOLES_CONFIG,
 )
 
-# Risk parameters — identical values to the day-breakout strategy.
-from live.daybreakout.config import RISK_CONFIG as DAYBREAKOUT_RISK
+# Import configuration from live pattern strategy (single source of truth)
+from live.patternstrategy.config import (
+    INSTRUMENTS as INSTRUMENTS_CONFIG,
+    PATTERN_CONFIG,
+    RISK_CONFIG as RISK,
+    RECENT_RANGE_FILTER_MINUTES,
+    DATA_DIR,
+)
 
-# ============================================================
-# CONFIGURATION
-# ============================================================
-
-INSTRUMENTS_CONFIG = {
-    "NIFTY": {
-        "name": "NIFTY",
-        "display_name": "NIFTY 50",
-        "spot_symbol": "Nifty 50",
-        "spot_token": "99926000",
-        "spot_exchange": "NSE",
-        "option_exchange": "NFO",
-        "default_lot_size": 65,
-        "strike_step": 50,
-        "expiry_mode": "weekly",
-    },
-    "SENSEX": {
-        "name": "SENSEX",
-        "display_name": "BSE SENSEX",
-        "spot_symbol": "SENSEX",
-        "spot_token": "99919000",
-        "spot_exchange": "BSE",
-        "option_exchange": "BFO",
-        "default_lot_size": 20,
-        "strike_step": 100,
-        "expiry_mode": "weekly",
-    },
-    "BANKNIFTY": {
-        "name": "BANKNIFTY",
-        "display_name": "BANKNIFTY",
-        "spot_symbol": "BANKNIFTY",
-        "spot_token": "99926009",
-        "spot_exchange": "NSE",
-        "option_exchange": "NFO",
-        "default_lot_size": 30,
-        "strike_step": 100,
-        "expiry_mode": "monthly",
-    },
-}
-
-# 5-minute candle pattern parameters.
-PATTERN_CONFIG = {
-    "candle_interval": "FIVE_MINUTE",
-    "min_candles": 2,            # minimum consecutive candles forming the pattern
-    "body_min_ratio": 0.50,      # signal candle body >= 50% of its range
-    "wick_max_ratio": 0.25,      # opposing wick <= 25% of its range
-    "open_gap_pct": 0.001,       # 2nd candle open within 0.10% of 1st close
-    "first_entry_hhmm": "09:30", # no entries before this bar-end time
-    "last_entry_hhmm": "14:45",  # no entries on/after this bar-end time
-    "eod_exit_hhmm": "15:10",    # normal square-off bar-end
-    "expiry_exit_hhmm": "14:45", # square-off bar-end on expiry day
-    "market_open_hhmm": "09:15",
-    "market_close_hhmm": "15:30",
-}
-
-RISK = DAYBREAKOUT_RISK  # same risk config as the day-breakout strategy
-
-DATA_DIR = ROOT / "data"
+# Backtest-specific cache directory (separate from live DATA_DIR)
 CACHE_DIR = ROOT / "backtest" / "cache_pattern"
 CACHE_DIR.mkdir(parents=True, exist_ok=True)
 
@@ -200,19 +151,84 @@ def _candle_metrics(bar: Dict[str, float]) -> Tuple[float, float, float]:
     return body / rng, wick / rng, direction
 
 
+# ============================================================
+# DATA FETCHING (5-minute spot candles)
+# ============================================================
+
+def fetch_spot_5m(smart_api, date_str: str, instrument_name: str) -> Optional[Dict[str, Dict[str, float]]]:
+    """
+    Returns 5-minute spot bars keyed by candle END timestamp
+    ("YYYY-MM-DDTHH:MM"), each with open/high/low/close of that bar.
+    """
+    cache_file = CACHE_DIR / f"spot_{instrument_name}_{date_str}.json"
+    if cache_file.exists():
+        try:
+            with open(cache_file, "r", encoding="utf-8") as f:
+                return json.load(f)
+        except Exception:
+            pass
+
+    inst_config = INSTRUMENTS_CONFIG[instrument_name]
+    res = smart_api.getCandleData({
+        "exchange": inst_config["spot_exchange"],
+        "symboltoken": inst_config["spot_token"],
+        "interval": PATTERN_CONFIG["candle_interval"],
+        "fromdate": f"{date_str} 09:15",
+        "todate": f"{date_str} 15:30",
+    })
+    if not res.get("status") or not res.get("data"):
+        return None
+
+    bars: List[Dict[str, Any]] = []
+    for candle in res["data"]:
+        try:
+            start = datetime.fromisoformat(candle[0][:19])
+        except (ValueError, TypeError):
+            continue
+        end = start + timedelta(minutes=5)
+        bars.append({
+            "end_ts": end.strftime("%Y-%m-%dT%H:%M"),
+            "start_hhmm": start.strftime("%H:%M"),
+            "open": float(candle[1]),
+            "high": float(candle[2]),
+            "low": float(candle[3]),
+            "close": float(candle[4]),
+        })
+    bars.sort(key=lambda b: b["end_ts"])
+
+    spot_data = {
+        b["end_ts"]: {"open": b["open"], "high": b["high"], "low": b["low"], "close": b["close"]}
+        for b in bars
+    }
+    with open(cache_file, "w", encoding="utf-8") as f:
+        json.dump(spot_data, f)
+    return spot_data
+
+
+# ============================================================
+# PATTERN DETECTION
+# ============================================================
+
 def detect_pattern(bars: List[Dict[str, Any]], idx: int) -> Optional[str]:
     """
-    Checks whether bars[idx-1] and bars[idx] form the entry pattern.
+    Checks whether the last N candles form the entry pattern.
     Returns "CE", "PE" or None. `bars` entries carry OHLC plus end_ts.
     """
-    # idx is the index of the just-closed signal candle; min_candles=2
-    # means bars[idx-1] and bars[idx] — so idx must be >= min_candles - 1.
-    if idx < PATTERN_CONFIG["min_candles"] - 1:
+    # idx is the index of the just-closed signal candle
+    min_candles = PATTERN_CONFIG["min_candles"]
+    if idx < min_candles - 1:
         return None
-    c1 = bars[idx - 1]
-    c2 = bars[idx]
 
-    body_ratio, wick_ratio, direction = _candle_metrics(c2)
+    # Get the last N candles
+    candles = bars[idx - min_candles + 1:idx + 1]
+    if len(candles) != min_candles:
+        return None
+
+    # The signal candle is the last one
+    signal_candle = candles[-1]
+    first_candle = candles[0]
+
+    body_ratio, wick_ratio, direction = _candle_metrics(signal_candle)
     if direction == 0:
         return None
     if body_ratio < PATTERN_CONFIG["body_min_ratio"]:
@@ -220,26 +236,75 @@ def detect_pattern(bars: List[Dict[str, Any]], idx: int) -> Optional[str]:
     if wick_ratio > PATTERN_CONFIG["wick_max_ratio"]:
         return None
 
-    # Second candle must open near the first candle's close.
-    open_gap = abs(c2["open"] - c1["close"])
-    open_tol = max(c1["close"] * PATTERN_CONFIG["open_gap_pct"], 0.05)
+    # Signal candle must open near the previous candle's close
+    prev_candle = candles[-2]
+    open_gap = abs(signal_candle["open"] - prev_candle["close"])
+    open_tol = max(prev_candle["close"] * PATTERN_CONFIG["open_gap_pct"], 0.05)
     if open_gap > open_tol:
         return None
 
     if direction > 0:
-        # First candle green, second closes above the first candle's high.
-        if c1["close"] <= c1["open"]:
+        # Bullish: all candles should be green, signal closes above first candle's high
+        for i in range(len(candles) - 1):
+            if candles[i]["close"] <= candles[i]["open"]:
+                return None
+        if signal_candle["close"] <= first_candle["high"]:
             return None
-        if c2["close"] <= c1["high"]:
+
+        # Breakout distance filter: close must be >= breakout_distance_pct of first candle's range above its high
+        first_range = first_candle["high"] - first_candle["low"]
+        breakout_distance = first_range * PATTERN_CONFIG.get("breakout_distance_pct", 0.12)
+        required_close = first_candle["high"] + breakout_distance
+        if signal_candle["close"] < required_close:
             return None
+
+        # CE requirements: close near highest price (strong close)
+        signal_range = signal_candle["high"] - signal_candle["low"]
+        if signal_range > 0:
+            close_position = (signal_candle["close"] - signal_candle["low"]) / signal_range
+            # Close should be in top 20% of range (near high)
+            if close_position < 0.80:
+                return None
         return "CE"
 
-    # First candle red, second closes below the first candle's low.
-    if c1["close"] >= c1["open"]:
+    # Bearish: all candles should be red, signal closes below first candle's low
+    for i in range(len(candles) - 1):
+        if candles[i]["close"] >= candles[i]["open"]:
+            return None
+    if signal_candle["close"] >= first_candle["low"]:
         return None
-    if c2["close"] >= c1["low"]:
+
+    # Breakout distance filter: close must be >= breakout_distance_pct of first candle's range below its low
+    first_range = first_candle["high"] - first_candle["low"]
+    breakout_distance = first_range * PATTERN_CONFIG.get("breakout_distance_pct", 0.12)
+    required_close = first_candle["low"] - breakout_distance
+    if signal_candle["close"] > required_close:
         return None
+
+    # PE requirements: close near lowest price (strong close)
+    signal_range = signal_candle["high"] - signal_candle["low"]
+    if signal_range > 0:
+        close_position = (signal_candle["close"] - signal_candle["low"]) / signal_range
+        # Close should be in bottom 20% of range (near low)
+        if close_position > 0.20:
+            return None
     return "PE"
+
+
+def _passes_recent_range_filter(bars: List[Dict[str, Any]], idx: int, side: str, minutes: int) -> bool:
+    candles = minutes // 5
+    if candles <= 0 or idx < candles:
+        return False
+    window = bars[idx - candles:idx]
+    if len(window) != candles:
+        return False
+
+    signal_close = bars[idx]["close"]
+    if side == "CE":
+        return signal_close > max(bar["high"] for bar in window)
+    if side == "PE":
+        return signal_close < min(bar["low"] for bar in window)
+    return False
 
 
 # ============================================================
@@ -455,6 +520,9 @@ def run_daily_pattern(
         side = detect_pattern(bars, idx)
         if side is None:
             continue
+        filter_minutes = RECENT_RANGE_FILTER_MINUTES.get(instrument_name)
+        if filter_minutes is not None and not _passes_recent_range_filter(bars, idx, side, filter_minutes):
+            continue
         last_signal_idx = idx
 
         spot = bar["close"]
@@ -470,10 +538,16 @@ def run_daily_pattern(
             if raw > 0:
                 sl_trigger = _round_price_up_to_tick(raw)
 
-        c1, c2 = bars[idx - 1], bars[idx]
+        # Get all candles for description
+        candle_count = PATTERN_CONFIG["min_candles"]
+        pattern_candles = bars[idx - candle_count + 1:idx + 1]
+        c1_desc = " | ".join([f"{c['end_hhmm']} O{c['open']:.1f} H{c['high']:.1f} L{c['low']:.1f} C{c['close']:.1f}" for c in pattern_candles[:-1]])
+        c2_desc = f"{pattern_candles[-1]['end_hhmm']} O{pattern_candles[-1]['open']:.1f} H{pattern_candles[-1]['high']:.1f} L{pattern_candles[-1]['low']:.1f} C{pattern_candles[-1]['close']:.1f}"
+
+        pattern_name = f"BULLISH_{candle_count}C" if side == "CE" else f"BEARISH_{candle_count}C"
         position = {
             "side": side,
-            "pattern": "BULLISH_2C" if side == "CE" else "BEARISH_2C",
+            "pattern": pattern_name,
             "strike": strike,
             "opt_type": opt_type,
             "entry_price": entry_price,
@@ -482,8 +556,8 @@ def run_daily_pattern(
             "spot": spot,
             "sl_trigger": sl_trigger,
             "peak_pnl": 0.0,
-            "c1_desc": f"{c1['end_hhmm']} O{c1['open']:.1f} H{c1['high']:.1f} L{c1['low']:.1f} C{c1['close']:.1f}",
-            "c2_desc": f"{c2['end_hhmm']} O{c2['open']:.1f} H{c2['high']:.1f} L{c2['low']:.1f} C{c2['close']:.1f}",
+            "c1_desc": c1_desc,
+            "c2_desc": c2_desc,
         }
 
     # Mark any still-open position at the last bar.
@@ -572,9 +646,12 @@ def run_backtest(
     print(f"  Signal   : 2 consecutive 5m candles (body>={PATTERN_CONFIG['body_min_ratio']:.0%}, "
           f"wick<={PATTERN_CONFIG['wick_max_ratio']:.0%}, 2nd close beyond 1st extreme)")
     print(f"  Trade    : single ATM option leg, both sides allowed")
+    filter_minutes = RECENT_RANGE_FILTER_MINUTES.get(instrument_name)
+    if filter_minutes is not None:
+        print(f"  Filter   : signal close beyond prior {filter_minutes}m high/low")
     print(f"  Entries  : {PATTERN_CONFIG['first_entry_hhmm']} -> {PATTERN_CONFIG['last_entry_hhmm']}, "
           f"EOD {PATTERN_CONFIG['eod_exit_hhmm']} (expiry day {PATTERN_CONFIG['expiry_exit_hhmm']})")
-    print(f"  Risk     : daybreakout RISK_CONFIG (fixed loss SL, trail {RISK.get('profit_threshold')} "
+    print(f"  Risk     : pattern RISK_CONFIG (fixed loss SL, trail {RISK.get('profit_threshold')} "
           f"/ step {RISK.get('min_profit_step')}, daily loss/profit, max {RISK.get('max_daily_trades')} trades)")
     print(f"  Size     : {lots} lot(s) x x_factor {x_factor} (lot size fetched dynamically)")
     print(f"  Pricing  : Black-Scholes (IV={bs_config['implied_volatility']:.1%}, "

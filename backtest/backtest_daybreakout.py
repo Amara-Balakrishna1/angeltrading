@@ -1741,7 +1741,7 @@ def main():
     parser.add_argument("--instrument", "-i", choices=["NIFTY", "SENSEX"], default="NIFTY", help="Instrument to backtest (default: NIFTY)")
     parser.add_argument("--combination", type=str2bool, nargs="?", const=True, default=False, help="Combination mode (true/false): test nearest expiry instrument per day (default: false)")
     parser.add_argument("--structure", "-s", choices=["spread", "naked"], default="spread", help="Option structure to test (spread or naked) (default: spread)")
-    parser.add_argument("--days", "-d", type=int, default=185, help="Number of past days to backtest (default: 185)")
+    parser.add_argument("--days", "-d", type=int, default=50, help="Number of past days to backtest (default: 185)")
     parser.add_argument("--lots", "-l", type=int, default=RISK_CONFIG.get("lots", 10), help=f"Lots to trade (default: {RISK_CONFIG.get('lots', 10)} from config)")
     parser.add_argument("--x-factor", "-x", type=float, default=RISK_CONFIG.get("x_factor", 1.0), help="Multiplier for position sizing and risk parameters (default: from RISK_CONFIG, e.g., 1.5 for 50%% more, 2.0 for double)")
     parser.add_argument("--end-date", type=str, default=None, help="End date for backtest in YYYY-MM-DD format (default: today)")

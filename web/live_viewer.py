@@ -1,8 +1,10 @@
-"""Read-only live dashboard for Day Breakout dual-mode runs.
+"""Read-only live dashboard for the trading strategies.
 
 Run with ``python web/live_viewer.py`` and open http://localhost:8766.
-The viewer reads the daily logger output and mode-specific trade CSVs; it does
-not connect to SmartAPI or place orders.
+Supports the Day Breakout dual-mode strategy (default) and the 5-minute
+Pattern Strategy via ``?strategy=pattern``. The viewer reads daily logger
+output and strategy trade CSVs; it does not connect to SmartAPI or place
+orders.
 """
 
 import csv
@@ -12,7 +14,7 @@ import sys
 from datetime import datetime, timezone, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import urlparse
+from urllib.parse import urlparse, parse_qs
 
 # Allow both ``python live/daybreakout/viewer.py`` and package execution.
 ROOT = Path(__file__).resolve().parents[1]
@@ -22,6 +24,7 @@ if str(ROOT) not in sys.path:
 # Direct paths to avoid package imports and dependencies
 DATA_DIR = ROOT / "data"
 LOGS_DIR = DATA_DIR / "daybreakout-logs"
+PATTERN_LOG_DIR = DATA_DIR / "patternstrategy-logs"
 
 PORT = 8766
 # IST is UTC+5:30
@@ -50,6 +53,99 @@ CANDLE_CONFIRMED_RE = re.compile(
 CANDLE_EXECUTION_RE = re.compile(
     r"Executing .*?\[(?P<mode>REVERSE|NO-REVERSE)\].*? - Reason: (?P<reason>.*?), Direction:"
 )
+PATTERN_LOG_RE = re.compile(
+    r"^(?P<time>\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}) \| (?P<level>[A-Z]+)\s*\| [^|]*\| (?P<msg>.*)$"
+)
+PATTERN_ENTRY_RE = re.compile(
+    r"ENTRY (?P<side>CE|PE) (?P<symbol>\S+) qty=(?P<qty>\d+) @ (?P<premium>[\d.]+) "
+    r"\(spot (?P<spot>[\d.]+), strike (?P<strike>\d+), SL trigger (?P<sl>[\d.]+)\)"
+)
+PATTERN_EXIT_RE = re.compile(
+    r"EXIT (?P<side>CE|PE) (?P<symbol>\S+) \| reason=(?P<reason>\S+) \| "
+    r"entry=(?P<entry>[\d.]+) exit=(?P<exit>[\d.]+) \| "
+    r"P&L=(?P<pnl>[+-]?[\d,.]+) \| day=(?P<day>[+-]?[\d,.]+)"
+)
+PATTERN_CANDLE_RE = re.compile(
+    r"5m Candle @ (?P<candle>\d{2}:\d{2}) - O:(?P<open>[\d.]+) "
+    r"H:(?P<high>[\d.]+) L:(?P<low>[\d.]+) C:(?P<close>[\d.]+)"
+    r"(?:\s*\|\s*(?P<reason>.*))?$"
+)
+
+try:
+    from live.patternstrategy.config import PATTERN_CONFIG, RISK_CONFIG
+except Exception:
+    PATTERN_CONFIG = {"min_candles": 2}
+    RISK_CONFIG = {}
+
+
+def _pattern_candle_metrics(bar):
+    candle_range = bar["high"] - bar["low"]
+    if candle_range <= 0:
+        return 0.0, 1.0, 0
+    direction = 1 if bar["close"] > bar["open"] else (-1 if bar["close"] < bar["open"] else 0)
+    body = abs(bar["close"] - bar["open"])
+    if direction > 0:
+        wick = min(bar["open"], bar["close"]) - bar["low"]
+    elif direction < 0:
+        wick = bar["high"] - max(bar["open"], bar["close"])
+    else:
+        wick = candle_range
+    return body / candle_range, wick / candle_range, direction
+
+
+def _pattern_decision_reason(index, candles):
+    cfg = PATTERN_CONFIG
+    min_candles = int(cfg.get("min_candles", 2))
+    if index < min_candles - 1:
+        return f"need {min_candles} candles, have {index + 1}"
+
+    signal = candles[index]
+    first = candles[index - min_candles + 1]
+    body_ratio, wick_ratio, direction = _pattern_candle_metrics(signal)
+    if direction == 0:
+        return "signal candle doji (O==C)"
+    if body_ratio < float(cfg.get("body_min_ratio", 0.50)):
+        return f"body {body_ratio:.0%} < {float(cfg.get('body_min_ratio', 0.50)):.0%}"
+    if wick_ratio > float(cfg.get("wick_max_ratio", 0.25)):
+        return f"wick {wick_ratio:.0%} > {float(cfg.get('wick_max_ratio', 0.25)):.0%}"
+
+    previous = candles[index - 1]
+    open_gap = abs(signal["open"] - previous["close"])
+    open_tol = max(previous["close"] * float(cfg.get("open_gap_pct", 0.001)), 0.05)
+    if open_gap > open_tol:
+        return f"open gap {open_gap:.1f} > tol {open_tol:.1f}"
+
+    prior_candles = candles[index - min_candles + 1:index]
+    if direction > 0:
+        if any(candle["close"] <= candle["open"] for candle in prior_candles):
+            return "prior candle not green"
+        if signal["close"] <= first["high"]:
+            return f"close {signal['close']:.1f} <= first high {first['high']:.1f}"
+        first_range = first["high"] - first["low"]
+        required_close = first["high"] + first_range * float(cfg.get("breakout_distance_pct", 0.12))
+        if signal["close"] < required_close:
+            return f"close {signal['close']:.1f} < breakout req {required_close:.1f}"
+        signal_range = signal["high"] - signal["low"]
+        if signal_range > 0:
+            close_position = (signal["close"] - signal["low"]) / signal_range
+            if close_position < 0.80:
+                return f"close pos {close_position:.0%} < 80%"
+        return "bullish pattern match"
+
+    if any(candle["close"] >= candle["open"] for candle in prior_candles):
+        return "prior candle not red"
+    if signal["close"] >= first["low"]:
+        return f"close {signal['close']:.1f} >= first low {first['low']:.1f}"
+    first_range = first["high"] - first["low"]
+    required_close = first["low"] - first_range * float(cfg.get("breakout_distance_pct", 0.12))
+    if signal["close"] > required_close:
+        return f"close {signal['close']:.1f} > breakdown req {required_close:.1f}"
+    signal_range = signal["high"] - signal["low"]
+    if signal_range > 0:
+        close_position = (signal["close"] - signal["low"]) / signal_range
+        if close_position > 0.20:
+            return f"close pos {close_position:.0%} > 20%"
+    return "bearish pattern match"
 
 
 def _summarize_candle_log(lines):
@@ -183,7 +279,165 @@ def _get_backtest_daily_summary():
     return {"source": source.name, "days": latest_days}
 
 
-def get_state():
+def get_pattern_state():
+    """State for the 5-minute Pattern Strategy (live/patternstrategy).
+
+    Reads data/patternstrategy-logs/patternstrategy-<YYYY-MM-DD>.log for
+    ENTRY/EXIT events and the raw log tail, plus completed trades from
+    data/<YYYY-MM-DD>/pattern_<INSTRUMENT>.csv.
+    """
+    now = datetime.now(IST)
+    day_key = now.strftime("%Y-%m-%d")
+    log_path = PATTERN_LOG_DIR / f"patternstrategy-{day_key}.log"
+    lines = []
+    if log_path.is_file():
+        try:
+            lines = log_path.read_text(encoding="utf-8", errors="replace").splitlines()
+        except OSError:
+            lines = []
+
+    trades = []
+    instruments = []
+    trade_dir = DATA_DIR / day_key
+    if trade_dir.is_dir():
+        for csv_path in sorted(trade_dir.glob("pattern_*.csv")):
+            name = csv_path.stem[len("pattern_"):]
+            if name and name not in instruments:
+                instruments.append(name)
+            for row in _read_csv(csv_path):
+                if (row.get("date") or "").strip() == day_key:
+                    trades.append(row)
+
+    open_positions = {}
+    position_exit_times = set()
+    last_update = None
+    log_tail = []
+    candles_by_time = {}
+    for line in lines:
+        if line:
+            last_update = line[:19]
+        parsed = PATTERN_LOG_RE.match(line)
+        level = parsed.group("level") if parsed else "INFO"
+        msg = parsed.group("msg").strip() if parsed else line.strip()
+        stamp_hhmmss = parsed.group("time")[11:] if parsed else line[:8]
+        log_tail.append({"time": stamp_hhmmss, "level": level, "msg": msg})
+
+        candle_match = PATTERN_CANDLE_RE.search(msg)
+        if candle_match:
+            cv = candle_match.groupdict()
+            entry = {
+                key: float(value)
+                for key, value in cv.items()
+                if key not in ("candle", "reason") and value is not None
+            }
+            entry["candle"] = cv["candle"]
+            if cv.get("reason"):
+                entry["reason"] = cv["reason"].strip()
+            candles_by_time[cv["candle"]] = entry
+            continue
+
+        entry_match = PATTERN_ENTRY_RE.search(msg)
+        if entry_match:
+            d = entry_match.groupdict()
+            open_positions[d["symbol"]] = {
+                "symbol": d["symbol"], "side": d["side"], "qty": int(d["qty"]),
+                "premium": float(d["premium"]), "spot": float(d["spot"]),
+                "strike": int(d["strike"]), "sl_trigger": float(d["sl"]),
+                "time": stamp_hhmmss,
+            }
+            continue
+        exit_match = PATTERN_EXIT_RE.search(msg)
+        if exit_match:
+            position = open_positions.pop(exit_match.group("symbol"), None)
+            if position:
+                position_exit_times.add(position["time"])
+
+    candles = [candles_by_time[key] for key in sorted(candles_by_time)]
+    max_daily_trades = int(RISK_CONFIG.get("max_daily_trades", 4))
+    daily_max_loss = float(RISK_CONFIG.get("daily_max_loss", -10000)) * float(RISK_CONFIG.get("x_factor", 0.5))
+    daily_max_profit = float(RISK_CONFIG.get("daily_max_profit", 35000)) * float(RISK_CONFIG.get("x_factor", 0.5))
+    realized_pnl = 0.0
+    for row in trades:
+        try:
+            realized_pnl += float((row.get("pnl") or "0").replace(",", ""))
+        except (TypeError, ValueError):
+            pass
+    trades = sorted(trades, key=lambda row: row.get("exit_time") or "")
+    day_pnl = realized_pnl
+    entry_times = [position["time"] for position in open_positions.values()]
+    entry_times.extend(sorted(position_exit_times))
+    position_intervals = []
+    active_from = None
+    for event_time in sorted(entry_times):
+        if active_from is None:
+            active_from = event_time
+        elif event_time in position_exit_times:
+            position_intervals.append((active_from, event_time))
+            active_from = None
+    if active_from is not None:
+        position_intervals.append((active_from, "99:99"))
+
+    trade_count_at = [0] * len(candles)
+    pnl_at = [0.0] * len(candles)
+    position_at = [False] * len(candles)
+    trade_index = 0
+    pnl_index = 0
+    interval_index = 0
+    for index, candle in enumerate(candles):
+        candle_time = candle["candle"]
+        while interval_index < len(position_intervals) and position_intervals[interval_index][0] <= candle_time:
+            start, end = position_intervals[interval_index]
+            position_at[index] = start <= candle_time <= end
+            interval_index += 1
+            break
+        while trade_index < len(trades) and (trades[trade_index].get("exit_time") or "") <= candle_time:
+            try:
+                pnl_at_value = float((trades[trade_index].get("pnl") or "0").replace(",", ""))
+            except (TypeError, ValueError):
+                pnl_at_value = 0.0
+            realized_pnl -= pnl_at_value
+            trade_index += 1
+        while pnl_index < len(trades) and (trades[pnl_index].get("exit_time") or "") <= candle_time:
+            pnl_index += 1
+        trade_count_at[index] = pnl_index
+        pnl_at[index] = realized_pnl
+
+    first_entry = str(PATTERN_CONFIG.get("first_entry_hhmm", "09:30"))
+    last_entry = str(PATTERN_CONFIG.get("last_entry_hhmm", "14:45"))
+    for index, candle in enumerate(candles):
+        if candle.get("reason"):
+            continue
+        if position_at[index]:
+            reason = "position open - no new entry"
+        elif trade_count_at[index] >= max_daily_trades or pnl_at[index] <= daily_max_loss or pnl_at[index] >= daily_max_profit:
+            reason = "daily limit reached"
+        elif candle["candle"] < first_entry or candle["candle"] >= last_entry:
+            reason = f"outside entry window {first_entry}-{last_entry}"
+        else:
+            reason = f"no trade: {_pattern_decision_reason(index, candles)}"
+        candle["reason"] = f"[viewer estimate] {reason}"
+
+    # Realized day P&L = sum of completed trades recorded in the CSV.
+    open_position = next(iter(open_positions.values()), None)
+    return {
+        "strategy": "pattern",
+        "date": now.strftime("%d %b %Y"),
+        "instrument": " + ".join(instruments) if instruments else "Pattern",
+        "updated": last_update or "No log data yet",
+        "spot": candles[-1]["close"] if candles else None,
+        "candles": candles,
+        "trade_count": len(trades),
+        "day_pnl": round(day_pnl, 2),
+        "trades": trades,
+        "open_position": open_position,
+        "log_lines": log_tail[-400:],
+        "trade_source": f"Pattern log · {log_path.name}" if log_path.is_file() else "Pattern log · no log today",
+    }
+
+
+def get_state(strategy="daybreakout"):
+    if strategy == "pattern":
+        return get_pattern_state()
     now = datetime.now(IST)
     day_key = now.strftime("%Y-%m-%d")
     log_path = LOGS_DIR / f"daybreakout-{day_key}.log"
@@ -416,6 +670,7 @@ def get_state():
     }
     active = [item for trade_id, item in positions.items() if trade_id not in completed_ids]
     return {
+        "strategy": "daybreakout",
         "date": now.strftime("%d %b %Y"), "instrument": current_instrument,
         "updated": last_update or "No log data yet", "spot": last_spot,
         "range_high": range_high, "range_low": range_low,
@@ -483,12 +738,12 @@ main{width:100%;max-width:none;margin:0;padding:20px 24px}
 .line-open{width:20px;height:2px;background:#fbbf24}
 .page-columns{display:grid;grid-template-columns:minmax(0,3fr) minmax(280px,1fr);gap:14px;align-items:start}
 .dashboard-main{min-width:0;width:100%}
-.candle-log-card{position:sticky;top:12px;height:calc(100vh - 40px);overflow:hidden}
-.candle-log-list{height:calc(100vh - 150px);overflow-y:auto;margin-top:10px}
-.candle-log-item{padding:10px 0;border-top:1px solid var(--line)}
-.candle-log-item h3{font-size:14px;margin:0 0 5px}
-.candle-log-item p{margin:4px 0}
-.candle-log-meta{color:var(--muted);font-size:12px}
+.candle-log-card{position:sticky;top:12px;height:calc(100vh - 40px);display:flex;flex-direction:column;overflow:hidden}
+.candle-log-list{flex:1;min-height:0;height:calc(100vh - 150px);overflow-y:auto;overflow-x:hidden;margin-top:10px}
+.candle-log-item{padding:8px 0;border-top:1px solid var(--line)}
+.candle-log-item h3{font-size:13px;margin:0 0 3px}
+.candle-log-item p{margin:3px 0;overflow-wrap:anywhere}
+.candle-log-meta{color:var(--muted);font-size:11px;overflow-wrap:anywhere}
 .modes{grid-template-columns:1fr 1fr}
 .mode-title{font-size:18px;font-weight:700;margin:0 0 12px}
 .rev{color:var(--purple)}
@@ -501,6 +756,11 @@ th{color:var(--muted);font-weight:600}
 .muted{color:var(--muted)}
 .pill{display:inline-block;border:1px solid var(--line);border-radius:20px;padding:5px 9px;margin:3px}
 .refresh{color:var(--muted);font-size:12px}
+.strategy-select{background:var(--card);color:var(--text);border:1px solid var(--line);border-radius:8px;padding:6px 10px;font:inherit;margin-bottom:8px}
+.log-feed{max-height:560px;overflow-y:auto;font:12px/1.55 Consolas,Menlo,monospace}
+.log-line{padding:4px 2px;border-bottom:1px solid var(--line);word-break:break-word}
+.log-line .lt{color:var(--muted);margin-right:8px}
+.lv-WARNING{color:#fbbf24}.lv-ERROR,.lv-CRITICAL{color:var(--red)}.lv-INFO{color:var(--muted)}
 .chart-header-left{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
 .chart-badges{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
 .p-pill{display:inline-flex;align-items:center;gap:4px;padding:3px 9px;border-radius:12px;font-size:11px;font-weight:600;border:1px solid transparent}
@@ -527,7 +787,7 @@ th{color:var(--muted);font-weight:600}
 .tt-desc{margin-top:6px;padding-top:6px;border-top:1px dashed rgba(148,163,184,0.2);font-size:11px;color:#94a3b8;word-break:break-word}
 h2{margin:18px 0 12px 0}
 @media(max-width:960px){.charts-row{grid-template-columns:1fr}}
-@media(max-width:800px){main{padding:12px}.page-columns{grid-template-columns:1fr}.candle-log-card{position:static;height:auto}.candle-log-list{height:auto}.modes{grid-template-columns:1fr}}
+@media(max-width:800px){main{padding:12px}.page-columns{grid-template-columns:1fr}.candle-log-card{position:static;height:auto}.candle-log-list{height:auto;max-height:45vh}.modes{grid-template-columns:1fr}}
 @media(prefers-color-scheme:light){
 :root{color-scheme:light;--bg:#f2f5fb;--card:#ffffff;--line:#dce4f0;--text:#17243b;--muted:#65748b;--green:#087f5b;--red:#d6455d;--purple:#7551c8;--blue:#1674b8;--grid:#d5deea;--axis:#64748b;--ink:#1e293b;--zero:#334155;--run:#1e293b}
 body{background:radial-gradient(ellipse at 12% 0%,#e6efff 0,transparent 38%),linear-gradient(180deg,#f5f7fc 0%,#edf2f9 100%);color:var(--text)}
@@ -576,8 +836,8 @@ main{height:100vh;padding:12px 18px;display:flex;flex-direction:column}
 .candle-log-list{height:calc(100vh - 120px);overflow-y:auto}
 }
 </style>
-</head><body><main><div class="head"><div><div class="label">Day Breakout &middot; Live Dual Mode</div><h1 id="title">Loading&hellip;</h1></div><div style="text-align:right"><div class="pill" id="trade-source">Live trade CSVs</div><div class="refresh" id="updated"></div></div></div>
-<section class="page-columns"><div class="dashboard-main"><section class="grid"><div class="card"><div class="label">Latest underlying spot</div><div class="value" id="spot">&mdash;</div></div><div class="card"><div class="label">Range high</div><div class="value" id="high">&mdash;</div></div><div class="card"><div class="label">Range low</div><div class="value" id="low">&mdash;</div></div><div class="card"><div class="label">Latest candle</div><div class="value" id="lastcandle">&mdash;</div></div></section>
+</head><body><main><div class="head"><div><div class="label" id="strategy-label">Day Breakout &middot; Live Dual Mode</div><h1 id="title">Loading&hellip;</h1></div><div style="text-align:right"><select id="strategy-select" class="strategy-select"><option value="daybreakout">Day Breakout</option><option value="pattern">Pattern Strategy</option></select><div class="pill" id="trade-source">Live trade CSVs</div><div class="refresh" id="updated"></div></div></div>
+<section class="page-columns" id="db-view"><div class="dashboard-main"><section class="grid"><div class="card"><div class="label">Latest underlying spot</div><div class="value" id="spot">&mdash;</div></div><div class="card"><div class="label">Range high</div><div class="value" id="high">&mdash;</div></div><div class="card"><div class="label">Range low</div><div class="value" id="low">&mdash;</div></div><div class="card"><div class="label">Latest candle</div><div class="value" id="lastcandle">&mdash;</div></div></section>
 <div class="charts-row">
 <section class="card chart-card"><div class="chart-header"><div class="label">Underlying movement &middot; 15 minute OHLC</div></div><div class="chart-wrap"><svg id="chart" viewBox="0 0 1000 270" preserveAspectRatio="none"></svg></div></section>
 <section class="card chart-card pnl-card">
@@ -612,7 +872,20 @@ main{height:100vh;padding:12px 18px;display:flex;flex-direction:column}
 <h2>Strategy outcomes</h2><section class="modes"><div class="card"><h3 class="mode-title rev">REVERSE &middot; Fade breakout</h3><div id="reverse"></div></div><div class="card"><h3 class="mode-title follow">NO-REVERSE &middot; Follow breakout</h3><div id="no-reverse"></div></div></section>
 <h2>Backtest daily profit / loss</h2><section class="card"><div class="label" id="backtest-source">Latest dual backtest CSV</div><div id="backtest-daily"></div></section>
 <h2>Live position P&amp;L</h2><section class="card" id="positions"></section></div>
-<aside class="card candle-log-card"><div class="label">15-minute candle decisions</div><div id="candle-log" class="candle-log-list"><p class="muted">Waiting for candle log entries.</p></div></aside></section></main>
+<aside class="card candle-log-card"><div class="label">15-minute candle decisions</div><div id="candle-log" class="candle-log-list"><p class="muted">Waiting for candle log entries.</p></div></aside></section>
+<section class="page-columns" id="pattern-view" style="display:none"><div class="dashboard-main">
+<section class="grid">
+<div class="card"><div class="label">Instrument</div><div class="value" id="p-instrument">&mdash;</div></div>
+<div class="card"><div class="label">Trades today</div><div class="value" id="p-trades">&mdash;</div></div>
+<div class="card"><div class="label">Day P&amp;L</div><div class="value" id="p-pnl">&mdash;</div></div>
+<div class="card"><div class="label">Open position</div><div class="value" id="p-open">&mdash;</div></div>
+</section>
+<div class="charts-row">
+<section class="card chart-card"><div class="chart-header"><div class="label">Underlying movement &middot; 5 minute OHLC</div></div><div class="chart-wrap"><svg id="p-chart" viewBox="0 0 1000 270" preserveAspectRatio="none"></svg></div></section>
+<section class="card chart-card"><div class="chart-header"><div class="label">Trade profit / loss (Rs.)</div><div class="chart-sub">Each bar: trade P&amp;L at exit &middot; Line: cumulative day P&amp;L</div></div><div class="chart-wrap"><svg id="p-pnl-chart" viewBox="0 0 640 250" preserveAspectRatio="xMidYMid meet"></svg></div></section>
+</div>
+<section class="card"><h2>Pattern trades</h2><div id="p-trades-table"></div></section>
+</div><aside class="card candle-log-card"><div class="label">5-minute candle decisions</div><div id="p-candle-log" class="candle-log-list"><p class="muted">Waiting for candle log entries.</p></div></aside></section></main>
 <div id="pnl-modal" style="display:none;position:fixed;top:0;left:0;right:0;bottom:0;background:rgba(0,0,0,0.8);z-index:1000;align-items:center;justify-content:center;padding:20px;"><div style="background:var(--card);border-radius:16px;padding:24px;width:95vw;max-width:1200px;max-height:95vh;overflow:auto;position:relative;border:1px solid var(--line);box-shadow:0 20px 60px rgba(0,0,0,0.4);"><button id="close-pnl-modal" style="position:absolute;top:16px;right:16px;background:none;border:none;cursor:pointer;font-size:24px;color:var(--muted);padding:8px;border-radius:6px;">&times;</button><div class="chart-header" style="margin-bottom:14px;"><div class="chart-header-left"><div><h2 style="margin:0;">Trade profit / loss</h2><div class="chart-sub pnl-chart-sub" id="pnl-chart-sub-expanded">Each trade: All trades (closed + open) as bars · Day total: Realized + floating P&amp;L combined over time</div></div><div id="pnl-summary-pills-expanded" class="chart-badges"></div></div><div class="chart-legend" style="margin-right:32px;"><div class="pnl-switch"><button type="button" data-view="trades" class="on">Each trade</button><button type="button" data-view="total">Day total</button></div><div class="pnl-switch mode-filter" id="mode-filter-expanded" style="display:none" title="Filter Day total line by mode"><button type="button" data-mode="REVERSE" class="on mf-rev">REVERSE</button><button type="button" data-mode="NO-REVERSE" class="on mf-follow">NO-REVERSE</button></div><span class="legend-item"><span class="legend-dot dot-rev"></span>REVERSE</span><span class="legend-item"><span class="legend-dot dot-follow"></span>NO-REVERSE</span><span class="legend-item"><span class="legend-line line-open"></span>Open</span><span class="legend-item" style="color:#38bdf8;font-size:10px;">— Cumulative</span></div></div><div class="chart-wrap" style="height:500px;"><svg id="pnl-chart-expanded" viewBox="0 0 1000 500" preserveAspectRatio="xMidYMid meet" style="width:100%;height:100%;"></svg></div></div></div>
 <div id="chart-tooltip" class="chart-tooltip"></div>
 <script>
@@ -637,7 +910,16 @@ document.getElementById('close-pnl-modal').addEventListener('click',()=>{documen
 document.getElementById('pnl-modal').addEventListener('click',e=>{if(e.target.id==='pnl-modal')e.target.style.display='none'});
 document.querySelectorAll('.pnl-switch:not(.mode-filter) button').forEach(btn=>{btn.addEventListener('click',e=>{document.querySelectorAll('.pnl-switch:not(.mode-filter) button').forEach(b=>b.classList.remove('on'));e.target.classList.add('on');currentPnlView=e.target.getAttribute('data-view');if(currentPnlState){drawPnlChart(currentPnlState);drawPnlChartExpanded(currentPnlState)}})});
 document.querySelectorAll('.mode-filter button').forEach(btn=>{btn.addEventListener('click',e=>{const mode=e.target.getAttribute('data-mode');pnlModes[mode]=!pnlModes[mode];document.querySelectorAll('.mode-filter button').forEach(b=>b.classList.toggle('on',!!pnlModes[b.getAttribute('data-mode')]));if(currentPnlState){drawPnlChart(currentPnlState);drawPnlChartExpanded(currentPnlState)}})});
-async function update(){try{let s=await fetch('/api/state',{cache:'no-store'}).then(r=>r.json());currentPnlState=s;document.getElementById('title').textContent=s.instrument+' · '+s.date;document.getElementById('updated').textContent='Last log update: '+s.updated+' · Refreshes every 5 seconds';const ts=document.getElementById('trade-source');if(ts)ts.textContent=s.trade_source;document.getElementById('spot').textContent=s.spot==null?'—':fmt(s.spot);document.getElementById('high').textContent=s.range_high==null?'—':fmt(s.range_high);document.getElementById('low').textContent=s.range_low==null?'—':fmt(s.range_low);document.getElementById('lastcandle').textContent=s.candles.length?s.candles[s.candles.length-1].candle:'—';drawChart(s);drawPnlChart(s);renderCandleLog(s.candle_log);document.getElementById('reverse').innerHTML=rows(s.modes.REVERSE);document.getElementById('no-reverse').innerHTML=rows(s.modes['NO-REVERSE']);renderBacktestDaily(s.backtest_daily);renderPositions(s.positions)}catch(e){console.error(e)}}update();setInterval(update,5000);
+const esc=s=>String(s??'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+let strategy=new URLSearchParams(location.search).get('strategy')||'daybreakout';
+const stratSel=document.getElementById('strategy-select');
+if(stratSel){stratSel.value=strategy;stratSel.addEventListener('change',()=>{strategy=stratSel.value;history.replaceState(null,'','?strategy='+strategy);update()})}
+function bindTips(svg){svg.querySelectorAll('[data-tip]').forEach(n=>{n.addEventListener('mouseenter',e=>showGenericTooltip(e,`<div class="tt-desc" style="margin:0;padding:0;border:none;font-size:12px;color:#e2e8f0;">${esc(n.getAttribute('data-tip'))}</div>`));n.addEventListener('mousemove',e=>moveTradeTooltip(e));n.addEventListener('mouseleave',()=>hideTradeTooltip())})}
+function drawPatternChart(s){const el=document.getElementById('p-chart');if(!el)return;const a=s.candles||[];if(!a.length){el.innerHTML='<text x="500" y="135" fill="#94a3b8" text-anchor="middle" font-size="13">Waiting for completed 5-minute candles in today&apos;s log</text>';return}const toMin2=t=>{const m=/^(\d{1,2}):(\d{2})/.exec(t||'');return m?Number(m[1])*60+Number(m[2]):null};const cmins=a.map(c=>toMin2(c.candle)),marks={};const addMark=(time,obj)=>{const tm=toMin2(time);if(tm==null)return;let idx=0;for(let i=0;i<cmins.length;i++){if(cmins[i]<=tm)idx=i;else break}(marks[idx]=marks[idx]||[]).push(obj)};(s.trades||[]).forEach(t=>{addMark(t.entry_time,{k:'E',bull:(t.pattern||'').indexOf('BULL')===0,label:(t.pattern||'')+' entry'});addMark(t.exit_time,{k:'X',bull:Number(t.pnl||0)>=0,label:(t.exit_reason||'exit')+' · P&L Rs. '+fmt(t.pnl)})});if(s.open_position)addMark(s.open_position.time,{k:'O',bull:s.open_position.side==='CE',label:'OPEN '+s.open_position.side+' '+s.open_position.symbol});let vals=a.flatMap(x=>[x.low,x.high]);if(s.spot!=null)vals.push(s.spot);let lo=Math.min(...vals),hi=Math.max(...vals),pad=(hi-lo)*0.08||5;lo-=pad;hi+=pad;const W=1000,H=270,padL=65,padR=25,padT=30,padB=32,cw=W-padL-padR,ch=H-padT-padB,bottom=H-padB;const X=i=>padL+(i+0.5)*(cw/Math.max(1,a.length));const Y=v=>padT+(hi-v)/(hi-lo)*ch;const candleW=Math.min(22,Math.max(5,(cw/Math.max(1,a.length))*0.6));let out='';for(let i=0;i<=4;i++){const v=lo+(hi-lo)*i/4,y=Y(v);out+=`<line x1="${padL}" x2="${W-padR}" y1="${y}" y2="${y}" stroke="#26334c" stroke-dasharray="3 3"/><text x="${padL-8}" y="${y+4}" fill="#94a3b8" font-size="11" text-anchor="end">${fmt(v)}</text>`}a.forEach((c,i)=>{const x=X(i),up=c.close>=c.open,color=up?'#37d39a':'#ff657a',yH=Y(c.high),yL=Y(c.low),yO=Y(c.open),yC=Y(c.close),top=Math.min(yO,yC),height=Math.max(2,Math.abs(yC-yO));out+=`<g data-tip="${c.candle} | O: ${fmt(c.open)} H: ${fmt(c.high)} L: ${fmt(c.low)} C: ${fmt(c.close)}${c.reason?' | '+c.reason:''}"><line x1="${x}" x2="${x}" y1="${yH}" y2="${yL}" stroke="${color}" stroke-width="1.5"/><rect x="${x-candleW/2}" y="${top}" width="${candleW}" height="${height}" fill="${color}" stroke="${color}" rx="1"/></g>`});const step=Math.max(1,Math.ceil(a.length/25));a.forEach((c,i)=>{if(i%step===0)out+=`<text x="${X(i)}" y="${bottom+16}" fill="#94a3b8" font-size="10" text-anchor="middle">${c.candle}</text>`});a.forEach((c,i)=>{const list=marks[i];if(!list)return;const x=X(i);list.forEach((m,j)=>{const y=m.k==='E'?(m.bull?Y(c.high)-14:Y(c.low)+14):(m.bull?Y(c.low)+10:Y(c.high)-10);if(m.k==='X'){out+=`<rect x="${x-4}" y="${y-4}" width="8" height="8" fill="${m.bull?'#37d39a':'#ff657a'}" stroke="#0f172a" stroke-width="1" transform="rotate(45 ${x} ${y})" data-tip="${esc(m.label)} @ ${c.candle}"/>`}else{out+=`<path d="M ${x} ${y} l 5 8 l -10 0 Z" fill="${m.bull?'#38bdf8':'#f472b6'}" stroke="#0f172a" stroke-width="1" data-tip="${esc(m.label)} @ ${c.candle}"/>`}})});el.innerHTML=out;bindTips(el)}
+function drawPatternPnl(s){const el=document.getElementById('p-pnl-chart');if(!el)return;const W=1000,H=250,pl=70,pr=20,pt=20,pb=30,cw=W-pl-pr,ch=H-pt-pb;const toMin=t=>{const m=/^(\d{1,2}):(\d{2})/.exec(t||'');return m?Number(m[1])*60+Number(m[2]):null};const trades=(s.trades||[]).map((t,i)=>({pnl:Number(t.pnl||0),min:toMin(t.exit_time||t.entry_time),exit:t.exit_time||'',idx:i+1,reason:t.exit_reason||'',pattern:t.pattern||''})).filter(t=>t.min!=null).sort((a,b)=>a.min-b.min);if(!trades.length){el.innerHTML='<text x="500" y="125" fill="#94a3b8" text-anchor="middle" font-size="13">No completed trades yet</text>';return}let cum=0;const pts=trades.map(t=>{cum+=t.pnl;return{min:t.min,cum}});const all=[0,...trades.map(t=>t.pnl),...pts.map(p=>p.cum)];let lo=Math.min(...all),hi=Math.max(...all),pad=(hi-lo)*0.15||500;lo-=pad;hi+=pad;const X=m=>pl+(m-555)/375*cw,Y=v=>pt+(hi-v)/(hi-lo)*ch,zero=Y(0);let out='';for(let i=0;i<=4;i++){const v=lo+(hi-lo)*i/4,y=Y(v);out+=`<line x1="${pl}" x2="${W-pr}" y1="${y}" y2="${y}" stroke="#26334c" stroke-dasharray="3 3"/><text x="${pl-8}" y="${y+4}" fill="#94a3b8" font-size="10" text-anchor="end">Rs. ${fmt(v)}</text>`}out+=`<line x1="${pl}" x2="${W-pr}" y1="${zero}" y2="${zero}" stroke="#64748b" stroke-width="1.5" stroke-dasharray="4 4"/>`;for(let m=555;m<=930;m+=60){const x=X(m),label=`${String(Math.floor(m/60)).padStart(2,'0')}:${String(m%60).padStart(2,'0')}`;out+=`<line x1="${x}" x2="${x}" y1="${pt}" y2="${pt+ch}" stroke="#1e293b"/><text x="${x}" y="${H-pb+16}" fill="#94a3b8" font-size="10" text-anchor="middle">${label}</text>`}const bw=Math.min(36,Math.max(10,(cw/Math.max(1,trades.length))*0.55)),totalW=trades.length*(bw+6)-6,startX=pl+(cw-totalW)/2;trades.forEach((t,i)=>{const x=startX+i*(bw+6),y=Y(t.pnl),h=Math.abs(y-zero),pc=t.pnl>=0;out+=`<rect x="${x}" y="${pc?y:zero}" width="${bw}" height="${Math.max(2,h)}" fill="${pc?'#37d39a':'#ff657a'}" opacity="0.75" rx="2" data-tip="Trade #${t.idx} · ${esc(t.pattern)} · ${esc(t.reason)} | P&L Rs. ${fmt(t.pnl)} | exit ${esc(t.exit)}"/>`});let path=`M ${X(555)} ${Y(0)}`;pts.forEach(p=>{path+=` L ${X(p.min)} ${Y(p.cum)}`});out+=`<path d="${path}" fill="none" stroke="#38bdf8" stroke-width="2.5" stroke-linejoin="round"/>`;const last=pts[pts.length-1];if(last){out+=`<circle cx="${X(last.min)}" cy="${Y(last.cum)}" r="5" fill="#38bdf8" stroke="#0f172a" stroke-width="2"/><text x="${X(last.min)}" y="${Y(last.cum)-10}" fill="#38bdf8" font-size="11" font-weight="700" text-anchor="middle">Rs. ${fmt(last.cum)}</text>`}el.innerHTML=out;bindTips(el)}
+function renderPatternCandles(s){const el=document.getElementById('p-candle-log');if(!el)return;el.replaceChildren();const toMin=t=>{const m=/^(\d{1,2}):(\d{2})/.exec(t||'');return m?Number(m[1])*60+Number(m[2]):null};const evs=[];(s.trades||[]).forEach(t=>{const em=toMin(t.entry_time),xm=toMin(t.exit_time);if(em!=null)evs.push({min:em,text:`ENTRY ${t.side||''} ${t.pattern||''} · Rs. ${fmt(t.entry_premium)}`});if(xm!=null)evs.push({min:xm,text:`EXIT ${t.exit_reason||''}${t.exit_detail?' · '+t.exit_detail:''} · P&L Rs. ${fmt(t.pnl)}`})});evs.sort((a,b)=>a.min-b.min);const rows=(s.candles||[]).slice().reverse();if(!rows.length){const p=document.createElement('p');p.className='muted';p.textContent='No completed 5-minute candles logged yet.';el.append(p);return}for(const c of rows){const cm=toMin(c.candle);const card=document.createElement('article');card.className='candle-log-item';const title=document.createElement('h3');title.textContent=c.candle+' candle';const meta=document.createElement('div');meta.className='candle-log-meta';meta.textContent=`O ${fmt(c.open)} · H ${fmt(c.high)} · L ${fmt(c.low)} · C ${fmt(c.close)}`;const summary=document.createElement('p');summary.textContent=c.reason||'No decision reason logged.';card.append(title,meta,summary);if(cm!=null){for(const e of evs){if(e.min>cm-5&&e.min<=cm){const d=document.createElement('p');d.className='muted';d.textContent='↳ '+e.text;card.append(d)}}}el.append(card)}}
+function renderPattern(s){document.getElementById('title').textContent=(s.instrument||'Pattern Strategy')+' · '+s.date;document.getElementById('updated').textContent='Last log update: '+s.updated+' · Refreshes every 5 seconds';document.getElementById('trade-source').textContent='Pattern strategy · live log';document.getElementById('p-instrument').textContent=s.instrument||'—';document.getElementById('p-trades').textContent=s.trade_count??'—';const pnl=document.getElementById('p-pnl');pnl.textContent='Rs. '+fmt(s.day_pnl);pnl.className='value '+(Number(s.day_pnl)>=0?'pos':'neg');const op=s.open_position,opEl=document.getElementById('p-open');if(op){opEl.textContent=op.side+' '+op.symbol;opEl.title='Qty '+op.qty+' @ Rs. '+fmt(op.premium)+' · spot '+fmt(op.spot)+' · strike '+op.strike+' · SL '+fmt(op.sl_trigger)+' · since '+op.time}else{opEl.textContent='None';opEl.title=''}const tbl=document.getElementById('p-trades-table'),trades=s.trades||[];if(!trades.length){tbl.innerHTML='<p class="muted">No completed pattern trades recorded today.</p>'}else{let h='<table><thead><tr><th>Exit / Reason</th><th>Pattern · signal candle</th><th>Contract</th><th>Entry → Exit premium</th><th>Qty</th><th>P&L</th><th>Hold</th></tr></thead><tbody>';trades.slice().reverse().forEach(t=>{const p=Number(t.pnl||0),contract=((t.strike||'')+' '+(t.opt_type||'')).trim()||'—';h+=`<tr><td>${esc(t.exit_time||'')}<br><span class="muted">${esc(t.exit_reason||'')}</span></td><td>${esc(t.pattern||'')}<br><span class="muted" title="${esc((t.c1||'')+'  |||  '+(t.c2||''))}">${esc(t.c2||'').slice(0,48)}</span></td><td>${esc(contract)}</td><td>Rs. ${fmt(t.entry_premium)} → Rs. ${fmt(t.exit_premium)}</td><td>${esc(t.quantity||'')}</td><td class="${p>=0?'pos':'neg'}">Rs. ${fmt(p)}</td><td>${t.hold_minutes!=null?esc(t.hold_minutes)+'m':''}</td></tr>`});tbl.innerHTML=h+'</tbody></table>'}drawPatternChart(s);drawPatternPnl(s);renderPatternCandles(s);}
+async function update(){try{let s=await fetch('/api/state?strategy='+encodeURIComponent(strategy),{cache:'no-store'}).then(r=>r.json());currentPnlState=s;const isPattern=s.strategy==='pattern';document.getElementById('db-view').style.display=isPattern?'none':'';document.getElementById('pattern-view').style.display=isPattern?'':'none';const sl=document.getElementById('strategy-label');if(sl)sl.textContent=isPattern?'Pattern Strategy · 5-minute candles':'Day Breakout · Live Dual Mode';if(isPattern){renderPattern(s);return}document.getElementById('title').textContent=s.instrument+' · '+s.date;document.getElementById('updated').textContent='Last log update: '+s.updated+' · Refreshes every 5 seconds';const ts=document.getElementById('trade-source');if(ts)ts.textContent=s.trade_source;document.getElementById('spot').textContent=s.spot==null?'—':fmt(s.spot);document.getElementById('high').textContent=s.range_high==null?'—':fmt(s.range_high);document.getElementById('low').textContent=s.range_low==null?'—':fmt(s.range_low);document.getElementById('lastcandle').textContent=s.candles.length?s.candles[s.candles.length-1].candle:'—';drawChart(s);drawPnlChart(s);renderCandleLog(s.candle_log);document.getElementById('reverse').innerHTML=rows(s.modes.REVERSE);document.getElementById('no-reverse').innerHTML=rows(s.modes['NO-REVERSE']);renderBacktestDaily(s.backtest_daily);renderPositions(s.positions)}catch(e){console.error(e)}}update();setInterval(update,5000);
 </script></body></html>"""
 
 
@@ -646,8 +928,10 @@ class Handler(BaseHTTPRequestHandler):
         pass
 
     def do_GET(self):
-        if urlparse(self.path).path == "/api/state":
-            body = json.dumps(get_state(), ensure_ascii=False).encode("utf-8")
+        parsed = urlparse(self.path)
+        if parsed.path == "/api/state":
+            strategy = parse_qs(parsed.query).get("strategy", ["daybreakout"])[0]
+            body = json.dumps(get_state(strategy), ensure_ascii=False).encode("utf-8")
             kind = "application/json; charset=utf-8"
         else:
             try:
@@ -668,8 +952,9 @@ class Handler(BaseHTTPRequestHandler):
 
 def main():
     server = ThreadingHTTPServer(("127.0.0.1", PORT), Handler)
-    print(f"Day Breakout Dual Viewer: http://localhost:{PORT}")
-    print(f"Reading daily logs from {LOGS_DIR} and trades from {DATA_DIR / 'trades'}")
+    print(f"Live Viewer: http://localhost:{PORT}")
+    print(f"Strategies: daybreakout (default) | pattern -> http://localhost:{PORT}?strategy=pattern")
+    print(f"Reading daily logs from {LOGS_DIR}, {PATTERN_LOG_DIR} and trades from {DATA_DIR}")
     print("Read-only dashboard. Press Ctrl+C to stop.")
     try:
         server.serve_forever()

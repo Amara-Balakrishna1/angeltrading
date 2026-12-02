@@ -173,7 +173,7 @@ def main():
     parser.add_argument("--structure", "-s", choices=["spread", "naked"], default="spread", help="Option structure")
     parser.add_argument("--lots", "-l", type=int, default=RISK_CONFIG.get("lots", 10), help=f"Lots to trade (default: {RISK_CONFIG.get('lots', 10)} from config)")
     parser.add_argument("--x-factor", "-x", type=float, default=RISK_CONFIG.get("x_factor", 1.0), help="Position sizing multiplier (default: from RISK_CONFIG)")
-    parser.add_argument("--days", "-d", type=int, default=185, help="Number of days to backtest")
+    parser.add_argument("--days", "-d", type=int, default=50, help="Number of days to backtest")
     parser.add_argument("--end-date", type=str, default=None, help="End date (YYYY-MM-DD)")
     parser.add_argument("--first-entry", default="09:30", help="First entry time")
     parser.add_argument("--vix-bearish-thresh", type=float, default=8.0, help="VIX bearish threshold")

@@ -258,6 +258,15 @@ def run_backtest(
                 bs_config=dict(BLACK_SCHOLES_CONFIG),
             )
 
+            if day_data and day_data.get("_no_trade"):
+                reason = day_data.get("reason", "no trade")
+                print(f"    ⏭️ {reason}")
+                daily_results.append({
+                    "status": "no_trade", "date": day_str,
+                    "message": reason, "instrument": chosen,
+                })
+                continue
+
             if not day_data:
                 print("    ❌ No data available")
                 daily_results.append({
@@ -335,10 +344,11 @@ if __name__ == "__main__":
     parser.add_argument("--combination", nargs="?", const=True, default=False,
                         type=lambda v: str(v).strip().lower() not in ("false", "0", "no"),
                         help="Evaluate NIFTY+SENSEX and trade whichever has the nearest weekly expiry each day (accepts optional true/false)")
-    parser.add_argument("--days", "-d", type=int, default=150, help="Number of trading days")
+    parser.add_argument("--days", "-d", type=int, default=50, help="Number of trading days")
     parser.add_argument("--lots", "-l", type=int, default=None,
                         help="Base number of lots (default: live config's lots)")
-    parser.add_argument("--side", "-s", choices=["AUTO", "CE", "PE"], default="AUTO", help="Strategy side")
+    parser.add_argument("--side", "-s", choices=["AUTO", "CE", "PE"], default="AUTO",
+                        help="Strategy side: AUTO (first-5m range breakout; unbroken after 15m -> PE), CE, or PE")
     parser.add_argument("--x-factor", "-x", type=float, default=None,
                         help="X-factor multiplier (default: live config's x_factor)")
     parser.add_argument("--enable-spread-2", action="store_true", default=False, help="Enable the third (Spread 2) leg")

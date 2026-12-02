@@ -2,7 +2,10 @@
 Backtest Engine for 3-Leg Options Strategy with Dynamic Spread Adjustment & Hedging
 - Entry: 9:30 AM | Exit: 3:10 PM
 - Decision Modes:
-    * AUTO: Decides CE or PE at 9:30 AM (Spot 9:30 >= Open 9:15 -> CE, else PE)
+    * AUTO: Decides CE or PE from the first 5-min candle (09:15-09:20) range -
+      a break above its high -> CE, below its low -> PE. If the range stays
+      unbroken, the check extends 15 minutes (through 09:45); still unbroken
+      -> PE by default.
     * CE (Bullish): BUY ATM CE, SELL ATM+1000 CE, SELL ATM+2500 CE | Hedge: BUY ATM-1000 PE
     * PE (Bearish): BUY ATM PE, SELL ATM-1000 PE, SELL ATM-2500 PE | Hedge: BUY ATM+1000 CE
 - Dynamic Spread Adjustment: If loss > 2000, move spread 2 closer by 500 points towards ATM
@@ -797,6 +800,52 @@ def build_bs_option_series(
     return option_data
 
 
+def _decide_side_from_5m_candles(candles, deadline: str = "09:30"):
+    """
+    AUTO side selection from the day's first 5-minute candle (09:15-09:20).
+
+    Mirrors the live strategies: the first candle defines a range
+    [low, high]; each later 5m candle before ``deadline`` is checked in
+    order - a break above the range high selects CE, a break below the
+    range low selects PE. deadline="09:30" is the normal entry window;
+    "09:45" is the 15-minute extension for inside-range days. Returns
+    (side, reason); side is None when no break occurred before deadline.
+    """
+    first = None
+    candidates = []
+    for c in candles or []:
+        hhmm = str(c[0])[11:16]
+        if hhmm == "09:15":
+            first = c
+        elif "09:20" <= hhmm < deadline:
+            candidates.append(c)
+    if first is None:
+        return None, "first 5m candle (09:15-09:20) not found in data"
+
+    range_high = float(first[2])
+    range_low = float(first[3])
+    candidates.sort(key=lambda c: str(c[0]))
+    for c in candidates:
+        hhmm = str(c[0])[11:16]
+        c_open, c_high, c_low, c_close = float(c[1]), float(c[2]), float(c[3]), float(c[4])
+        broke_high = c_high > range_high
+        broke_low = c_low < range_low
+        if broke_high and broke_low:
+            side = "CE" if c_close > c_open else "PE"
+            reason = (
+                f"5m candle {hhmm} broke both bounds [{range_low:.2f}, {range_high:.2f}]; "
+                f"close {c_close:.2f} vs open {c_open:.2f}"
+            )
+            return side, reason
+        if broke_high:
+            return "CE", f"5m candle {hhmm} high {c_high:.2f} > first-5m high {range_high:.2f}"
+        if broke_low:
+            return "PE", f"5m candle {hhmm} low {c_low:.2f} < first-5m low {range_low:.2f}"
+    return None, (
+        f"no break of first-5m range [{range_low:.2f}, {range_high:.2f}] before {deadline}"
+    )
+
+
 def fetch_option_data(
     smart_api,
     date_str: str,
@@ -850,6 +899,27 @@ def fetch_option_data(
                 "close": float(candle[4])
             }
 
+    # First-5m candles for AUTO side selection (cached with the day data).
+    # Cached copies must cover through 09:40 so the 15-min inside-range
+    # extension can be evaluated; older caches stop at 09:30 and are refetched.
+    first5m = (cached_data or {}).get("first5m")
+    stale_5m = first5m is not None and not any(
+        str(c[0])[11:16] >= "09:40" for c in first5m
+    )
+    if (first5m is None or stale_5m) and side.upper() == "AUTO":
+        try:
+            res5m = smart_api.getCandleData({
+                "exchange": inst_config["spot_exchange"],
+                "symboltoken": str(inst_config["spot_token"]),
+                "interval": "FIVE_MINUTE",
+                "fromdate": f"{date_str} 09:15",
+                "todate": f"{date_str} 09:45",
+            })
+            first5m = (res5m or {}).get("data") or []
+        except Exception as e:
+            print(f"    ⚠️ 5m candle fetch failed for {date_str}: {e}")
+            first5m = []
+
     # Extract 9:15 Open and 9:30 Close
     spot_915_open = None
     spot_930 = None
@@ -867,8 +937,24 @@ def fetch_option_data(
 
     # Determine strategy side: CE or PE
     if side.upper() == "AUTO":
-        chosen_side = "CE" if spot_930 >= spot_915_open else "PE"
-        decision_reason = f"Spot 9:30 ({spot_930:.2f}) >= Open 9:15 ({spot_915_open:.2f})" if chosen_side == "CE" else f"Spot 9:30 ({spot_930:.2f}) < Open 9:15 ({spot_915_open:.2f})"
+        chosen_side, decision_reason = _decide_side_from_5m_candles(first5m, deadline="09:30")
+        if chosen_side is None and first5m:
+            # Inside-range day: wait 15 minutes (through the 09:40 candle);
+            # a break in that window still picks the side, otherwise PE.
+            chosen_side, decision_reason = _decide_side_from_5m_candles(first5m, deadline="09:45")
+            if chosen_side is None and decision_reason.startswith("no break"):
+                chosen_side = "PE"
+                decision_reason = f"{decision_reason}; default PE after 15-min wait"
+        if chosen_side is None:
+            if first5m:
+                print(f"    ⏭️ AUTO: {decision_reason}; skipping {date_str}")
+                return {"_no_trade": True, "reason": decision_reason, "date": date_str}
+            # No 5m data at all: fall back to the legacy open-vs-9:30 rule
+            chosen_side = "CE" if spot_930 >= spot_915_open else "PE"
+            decision_reason = (
+                f"Spot 9:30 ({spot_930:.2f}) vs Open 9:15 ({spot_915_open:.2f}) "
+                "(fallback: first-5m data unavailable)"
+            )
     elif side.upper() == "PE":
         chosen_side = "PE"
         decision_reason = "Manual PE mode"
@@ -947,6 +1033,7 @@ def fetch_option_data(
         "spot": spot_data,
         "spot_915_open": spot_915_open,
         "spot_930": spot_930,
+        "first5m": first5m,
         "chosen_side": chosen_side,
         "decision_reason": decision_reason,
         "atm_strike": atm_strike,
@@ -3430,6 +3517,15 @@ def run_backtest(instrument_name: str, custom_date: Optional[datetime] = None, d
                 bs_config=bs_config,
             )
             
+            if day_data and day_data.get("_no_trade"):
+                reason = day_data.get("reason", "no trade")
+                print(f"⏭️ {reason}")
+                daily_results.append({
+                    "status": "no_trade", "date": day_str,
+                    "message": reason, "instrument": instrument_name,
+                })
+                continue
+
             if not day_data:
                 print("❌ No data available")
                 daily_results.append({"status": "error", "date": day_str, "message": "No data available", "instrument": instrument_name})
@@ -3518,7 +3614,7 @@ def main():
     parser.add_argument("--lots", "-l", type=int, default=None,
                         help="Number of lots to trade (default: live config's lots)")
     parser.add_argument("--side", "-s", choices=["AUTO", "CE", "PE"], default="AUTO",
-                        help="Strategy side: AUTO (decide based on 9:30 Spot vs 9:15 Open), CE (Bullish), or PE (Bearish) (default: AUTO)")
+                        help="Strategy side: AUTO (first-5m candle range breakout - high break -> CE, low break -> PE, unbroken after 15m -> PE), CE (Bullish), or PE (Bearish) (default: AUTO)")
     parser.add_argument("--iv", type=float, default=BLACK_SCHOLES_CONFIG["implied_volatility"],
                         help="Black-Scholes implied volatility, e.g. 0.15 for 15%% (default: %(default)s)")
     parser.add_argument("--risk-free-rate", type=float, default=BLACK_SCHOLES_CONFIG["risk_free_rate"],

@@ -73,6 +73,119 @@ def _fetch_15m_spot_candles(smart_api: SmartConnect, inst_config: Dict[str, Any]
     return (res or {}).get("data") or []
 
 
+def _fetch_5m_spot_candles(smart_api: SmartConnect, inst_config: Dict[str, Any]):
+    """Fetches today's 5-minute spot candles for the instrument (09:15 -> now)."""
+    now = datetime.now()
+    day_open = now.replace(hour=9, minute=15, second=0, microsecond=0)
+    try:
+        res = smart_api.getCandleData({
+            "exchange": inst_config["spot_exchange"],
+            "symboltoken": str(inst_config["spot_token"]),
+            "interval": "FIVE_MINUTE",
+            "fromdate": day_open.strftime("%Y-%m-%d %H:%M"),
+            "todate": now.strftime("%Y-%m-%d %H:%M"),
+        })
+    except Exception as e:
+        logger.warning(f"5m spot candle fetch failed: {e}")
+        return []
+    return (res or {}).get("data") or []
+
+
+def _auto_side_from_first_5m(candles, now: Optional[datetime] = None, deadline: str = None):
+    """
+    AUTO side selection from the day's first 5-minute candle (09:15-09:20).
+
+    The first candle defines a range [low, high]. Each later 5m candle that
+    completed before ``deadline`` is checked in order: a break above the
+    range high selects CE, a break below the range low selects PE.
+    deadline defaults to ENTRY_TIME (09:30); "09:45" is the 15-minute
+    inside-range extension. Returns (side, reason); side is None when no
+    break has occurred yet.
+    """
+    now = now or datetime.now()
+    deadline = deadline or ENTRY_TIME
+    first = None
+    candidates = []
+    for c in candles or []:
+        try:
+            ts = _parse_candle_ts(c[0])
+        except Exception:
+            continue
+        hhmm = ts.strftime("%H:%M")
+        if hhmm == "09:15":
+            first = c
+        elif "09:20" <= hhmm < deadline:
+            candidates.append((ts, c))
+    if first is None:
+        return None, "first 5m candle (09:15-09:20) not available"
+
+    range_high = float(first[2])
+    range_low = float(first[3])
+    candidates.sort(key=lambda item: item[0])
+    for ts, c in candidates:
+        if ts + timedelta(minutes=5) > now:
+            continue  # candle still forming
+        c_hhmm = ts.strftime("%H:%M")
+        c_open, c_high, c_low, c_close = float(c[1]), float(c[2]), float(c[3]), float(c[4])
+        broke_high = c_high > range_high
+        broke_low = c_low < range_low
+        if broke_high and broke_low:
+            side = "CE" if c_close > c_open else "PE"
+            reason = (
+                f"5m candle {c_hhmm} broke both bounds [{range_low:.2f}, {range_high:.2f}]; "
+                f"close {c_close:.2f} vs open {c_open:.2f}"
+            )
+            return side, reason
+        if broke_high:
+            return "CE", f"5m candle {c_hhmm} high {c_high:.2f} > first-5m high {range_high:.2f}"
+        if broke_low:
+            return "PE", f"5m candle {c_hhmm} low {c_low:.2f} < first-5m low {range_low:.2f}"
+    return None, (
+        f"no break of first-5m range [{range_low:.2f}, {range_high:.2f}] before {deadline}"
+    )
+
+
+def _resolve_auto_side(smart_api: SmartConnect, inst_config: Dict[str, Any]):
+    """
+    Resolves the AUTO side. Checks completed 5m candles immediately; if the
+    09:25-09:30 candle has not closed yet, waits for ENTRY_TIME and re-checks
+    once. If the range is still unbroken at ENTRY_TIME, waits another 15
+    minutes (through the 09:40 candle) - a break in that window still picks
+    the side, otherwise PE is taken by default. Returns (side, reason);
+    side is None only when the first-5m candle itself is unavailable.
+    """
+    side, reason = _auto_side_from_first_5m(_fetch_5m_spot_candles(smart_api, inst_config))
+    if side is not None:
+        return side, reason
+
+    now = datetime.now()
+    th, tm = (int(p) for p in ENTRY_TIME.split(":"))
+    entry_dt = now.replace(hour=th, minute=tm, second=0, microsecond=0)
+    if now < entry_dt + timedelta(minutes=2):
+        _wait_until(ENTRY_TIME, f"{ENTRY_TIME} for AUTO side decision")
+        time.sleep(8)  # let the 09:25-09:30 candle close
+        side, reason = _auto_side_from_first_5m(_fetch_5m_spot_candles(smart_api, inst_config))
+        if side is not None:
+            return side, reason
+
+    # Inside-range extension: wait 15 minutes, then re-check through 09:45.
+    extended_dt = entry_dt + timedelta(minutes=15)
+    extended_hhmm = extended_dt.strftime("%H:%M")
+    now = datetime.now()
+    if now < extended_dt + timedelta(minutes=2):
+        _wait_until(extended_hhmm, f"{extended_hhmm} for AUTO side extension")
+        time.sleep(8)  # let the 09:40-09:45 candle close
+    if reason.startswith("no break") or side is None:
+        side, reason = _auto_side_from_first_5m(
+            _fetch_5m_spot_candles(smart_api, inst_config), deadline=extended_hhmm
+        )
+        if side is not None:
+            return side, reason
+        if reason.startswith("no break"):
+            return "PE", f"{reason}; default PE after 15-min wait"
+    return side, reason
+
+
 def _is_reentry_exit(exit_reason: str) -> bool:
     """True for Spread-1 stop-loss / broker SL on Spread 1 / trailing-profit exits."""
     r = (exit_reason or "").lower()
@@ -243,18 +356,56 @@ def run_3leg_strategy(
     logger.info(f"Current Spot: {spot_ltp:.2f}")
 
     # Determine side
-    if side.upper() == "AUTO":
-        # For AUTO mode, we need 9:15 open price to decide
-        # In live trading, we'll default to CE if AUTO and no 9:15 data available
-        # In a full implementation, you'd fetch the 9:15 candle
-        chosen_side = "CE"  # Default to CE for now
-        decision_reason = "AUTO mode - defaulting to CE (implement 9:15 comparison for full logic)"
-    elif side.upper() == "PE":
+    side_upper = side.upper()
+    if side_upper == "AUTO":
+        chosen_side, decision_reason = _resolve_auto_side(smart_api, inst_config)
+        if chosen_side is None:
+            msg = f"AUTO side undecided ({decision_reason}); no trade today"
+            print(f"[!] {msg}")
+            logger.info(msg)
+            return {
+                "status": "no_trade",
+                "side": "AUTO",
+                "entry_time": "",
+                "exit_time": "",
+                "exit_reason": decision_reason,
+                "hedge_bought": False,
+                "hedge_exited": False,
+                "hedge_exit_time": "",
+                "hedge_exit_pnl": 0.0,
+                "atm_exited": False,
+                "atm_exit_time": "",
+                "atm_exit_pnl": 0.0,
+                "reversed": False,
+                "reversal_time": "",
+                "reversal_reason": "",
+                "leg_1_exited": False,
+                "leg_1_exit_time": "",
+                "leg_1_exit_pnl": 0.0,
+                "leg_2_exited": False,
+                "leg_2_exit_time": "",
+                "leg_2_exit_pnl": 0.0,
+                "final_pnl": 0.0,
+                "max_pnl": 0.0,
+                "min_pnl": 0.0,
+            }
+        # Refresh spot so strike selection uses the price at decision time
+        spot_ltp = get_ltp(
+            smart_api,
+            inst_config["spot_token"],
+            inst_config["spot_symbol"],
+            inst_config["spot_exchange"]
+        )
+        print(f"[+] Current Spot: {spot_ltp:.2f}")
+        logger.info(f"Current Spot (AUTO decision): {spot_ltp:.2f}")
+    elif side_upper == "PE":
         chosen_side = "PE"
         decision_reason = "Manual PE mode"
-    else:
+    elif side_upper == "CE":
         chosen_side = "CE"
         decision_reason = "Manual CE mode"
+    else:
+        raise ValueError(f"Invalid side '{side}': must be CE, PE or AUTO")
 
     print(f"[+] Strategy Side: {chosen_side} ({decision_reason})")
     logger.info(f"Strategy Side: {chosen_side} - {decision_reason}")

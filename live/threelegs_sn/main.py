@@ -1,7 +1,7 @@
 """
 Main Launcher for SN Combination 3-Leg Options Strategy.
 Trades NIFTY or SENSEX weekly options (whichever has the nearest expiry)
-on a single user-chosen side (CE or PE).
+on a single side: user-chosen CE/PE, or AUTO (first-5m range breakout).
 """
 
 import sys
@@ -83,9 +83,10 @@ def main():
     parser.add_argument(
         "--side",
         "-s",
-        choices=["CE", "PE"],
-        required=True,
-        help="Strategy side: CE or PE - REQUIRED"
+        choices=["CE", "PE", "AUTO"],
+        default="AUTO",
+        help="Strategy side: CE, PE, or AUTO (default: AUTO = first-5m candle "
+             "range breakout - high break -> CE, low break -> PE)"
     )
     parser.add_argument(
         "--instrument",
@@ -156,7 +157,8 @@ def main():
     print(f"  Monitoring   : {', '.join(MONITORING_TIMES)}")
     print(f"  Instrument   : {instrument_name} ({inst_config.get('display_name', instrument_name)})"
           f"{' [COMBINATION: nearest expiry]' if args.instrument == 'SN' else ''}")
-    print(f"  Side         : {args.side}")
+    print(f"  Side         : {args.side}"
+          + (" (first-5m range breakout)" if args.side == "AUTO" else ""))
     print(f"  Base Lots    : {args.lots}")
     print(f"  X-Factor     : {active_x_factor}x")
     print(f"  Effective Lots: {effective_lots}")
